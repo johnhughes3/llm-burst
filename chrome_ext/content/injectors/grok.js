@@ -269,19 +269,48 @@
         /* ignore */
       }
     } else {
-      u.setContentEditableText(editor, value);
-      try {
-        const range = document.createRange();
-        range.selectNodeContents(editor);
-        range.collapse(false);
-        const selection = window.getSelection();
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-      } catch {
-        /* selection is not required for confirmation */
+      // React-backed contenteditables can briefly expose a DOM-only write and
+      // then reconcile it away. Prefer a native insertion event while the
+      // editor has an explicitly verified selection; use the shared DOM setter
+      // only for editors that do not support the native command.
+      const inserted = await tryExecCommandInsert(editor, value);
+      if (!inserted || !editorMatches(editor, value)) {
+        u.setContentEditableText(editor, value);
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(editor);
+          range.collapse(false);
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+        } catch {
+          /* selection is not required for confirmation */
+        }
       }
     }
     await wait(80);
+  }
+
+  function selectEditorContents(editor) {
+    if (!(editor instanceof HTMLElement)) return false;
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      const selection = window.getSelection();
+      if (!selection) return false;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      const withinEditor = (node) => node === editor || editor.contains(node);
+      const selected = selection.rangeCount === 1 && selection.getRangeAt(0);
+      return Boolean(
+        selected &&
+          withinEditor(selected.startContainer) &&
+          withinEditor(selected.endContainer) &&
+          selected.commonAncestorContainer === editor,
+      );
+    } catch {
+      return false;
+    }
   }
 
   async function tryExecCommandInsert(editor, text) {
@@ -295,16 +324,7 @@
         /* ignore */
       }
     }
-    try {
-      document.execCommand('selectAll', false);
-    } catch {
-      /* ignore */
-    }
-    try {
-      document.execCommand('delete', false);
-    } catch {
-      /* ignore */
-    }
+    if (!selectEditorContents(editor)) return false;
     let inserted = false;
     try {
       inserted = document.execCommand('insertText', false, String(text ?? ''));

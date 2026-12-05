@@ -16,6 +16,7 @@ declare global {
     llmBurst: { injectors: Record<string, any> };
     __sendClicks: number;
     __submittedText: string;
+    __nativeInputEvents: number;
     __privateActive: boolean;
     __privateClicks: number;
     __researchActive: boolean;
@@ -68,6 +69,22 @@ test.describe('Grok injector', () => {
     expect(await page.evaluate(() => window.__submittedText)).toContain(
       'Delayed plaintext message',
     );
+  });
+
+  test('uses trusted native insertion for the hydrated Message Grok editor', async ({ page }) => {
+    await loadGrokInjector(page, { reactLikeContentEditable: true });
+
+    const result = await page.evaluate(async () =>
+      window.llmBurst.injectors.GROK.submit({
+        prompt: 'First line\nSecond line',
+        options: {},
+      }),
+    );
+
+    expect(result.ok).toBe(true);
+    expect(await page.evaluate(() => window.__nativeInputEvents)).toBeGreaterThan(0);
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
+    expect(await page.evaluate(() => window.__submittedText)).toBe('First line\nSecond line');
   });
 
   test('does not replay a slow accepted send', async ({ page }) => {

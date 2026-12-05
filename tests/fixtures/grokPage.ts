@@ -10,6 +10,7 @@ export interface GrokFixtureOptions {
   sendDelayMs?: number;
   sendCompletionDelayMs?: number;
   acceptSend?: boolean;
+  reactLikeContentEditable?: boolean;
 }
 
 const defaults: Required<GrokFixtureOptions> = {
@@ -22,19 +23,25 @@ const defaults: Required<GrokFixtureOptions> = {
   sendDelayMs: 0,
   sendCompletionDelayMs: 0,
   acceptSend: true,
+  reactLikeContentEditable: false,
 };
 
-function editorMarkup(variant: GrokEditorVariant, includeHiddenEditor: boolean): string {
+function editorMarkup(
+  variant: GrokEditorVariant,
+  includeHiddenEditor: boolean,
+  reactLikeContentEditable: boolean,
+): string {
+  const ariaLabel = reactLikeContentEditable ? 'Message Grok' : 'Ask Grok anything';
   const hidden = includeHiddenEditor
     ? variant === 'textarea'
-      ? '<textarea aria-label="Ask Grok anything" style="display:none"></textarea>'
-      : `<div contenteditable="${variant === 'plaintext-only' ? 'plaintext-only' : 'true'}" aria-label="Ask Grok anything" style="display:none"></div>`
+      ? `<textarea aria-label="${ariaLabel}" style="display:none"></textarea>`
+      : `<div contenteditable="${variant === 'plaintext-only' ? 'plaintext-only' : 'true'}" aria-label="${ariaLabel}" style="display:none"></div>`
     : '';
   if (variant === 'textarea') {
-    return `${hidden}<textarea id="composer" aria-label="Ask Grok anything" placeholder="Ask Grok anything"></textarea>`;
+    return `${hidden}<textarea id="composer" aria-label="${ariaLabel}" placeholder="Ask Grok anything"></textarea>`;
   }
   const mode = variant === 'plaintext-only' ? 'plaintext-only' : 'true';
-  return `${hidden}<div id="composer" contenteditable="${mode}" role="textbox" aria-label="Ask Grok anything"><p><br /></p></div>`;
+  return `${hidden}<div id="composer" contenteditable="${mode}" role="textbox" aria-label="${ariaLabel}"><p><br /></p></div>`;
 }
 
 export function createGrokFixture(options: GrokFixtureOptions = {}): string {
@@ -54,7 +61,7 @@ export function createGrokFixture(options: GrokFixtureOptions = {}): string {
   const signIn = config.signIn ? '<button id="sign-in" type="button">Sign in</button>' : '';
   const composerMarkup = config.signIn
     ? ''
-    : editorMarkup(config.variant, config.includeHiddenEditor);
+    : editorMarkup(config.variant, config.includeHiddenEditor, config.reactLikeContentEditable);
 
   return `<!doctype html>
 <html lang="en">
@@ -91,15 +98,27 @@ export function createGrokFixture(options: GrokFixtureOptions = {}): string {
       const sendDelayMs = ${Number(config.sendDelayMs) || 0};
       const sendCompletionDelayMs = ${Number(config.sendCompletionDelayMs) || 0};
       const acceptSend = ${config.acceptSend ? 'true' : 'false'};
+      const reactLikeContentEditable = ${config.reactLikeContentEditable ? 'true' : 'false'};
       window.__sendClicks = 0;
       window.__submittedText = '';
+      window.__nativeInputEvents = 0;
       window.__privateActive = false;
       window.__privateClicks = 0;
       window.__researchActive = false;
 
-      const textOf = () => !editor ? '' : ('value' in editor
-        ? editor.value
-        : (editor.innerText || editor.textContent || '').replace(/\\u00a0/g, ' '));
+      const contentEditableText = () => {
+        if (!editor) return '';
+        const blocks = Array.from(editor.children);
+        if (blocks.length) {
+          return blocks
+            .map((block) => (block.innerText || block.textContent || '').replace(/\\u00a0/g, ' '))
+            .join('\\n');
+        }
+        return (editor.innerText || editor.textContent || '').replace(/\\u00a0/g, ' ');
+      };
+      const textOf = () => !editor ? '' : ('value' in editor ? editor.value : contentEditableText());
+      let acceptedText = '';
+      let reconcileTimer = null;
       const updateSend = () => {
         const enabled = textOf().trim().length > 0;
         setTimeout(() => {
@@ -107,9 +126,42 @@ export function createGrokFixture(options: GrokFixtureOptions = {}): string {
           sendButton.setAttribute('aria-disabled', enabled ? 'false' : 'true');
         }, sendDelayMs);
       };
+      const reconcileReactValue = () => {
+        if (!reactLikeContentEditable || !editor || 'value' in editor) return;
+        if (textOf() !== acceptedText) {
+          editor.innerHTML = acceptedText ? '' : '<p><br /></p>';
+          if (acceptedText) editor.textContent = acceptedText;
+        }
+        updateSend();
+      };
+      const scheduleReactReconcile = () => {
+        if (!reactLikeContentEditable) return;
+        if (reconcileTimer) clearTimeout(reconcileTimer);
+        reconcileTimer = setTimeout(reconcileReactValue, 120);
+      };
+      const isTrustedTextInsertion = (event) =>
+        event instanceof InputEvent && event.inputType === 'insertText' && event.isTrusted;
+      const handleBeforeInput = (event) => {
+        if (!reactLikeContentEditable) {
+          updateSend();
+        } else if (!isTrustedTextInsertion(event)) {
+          scheduleReactReconcile();
+        }
+      };
+      const handleInput = (event) => {
+        if (!reactLikeContentEditable) {
+          updateSend();
+        } else if (isTrustedTextInsertion(event)) {
+          window.__nativeInputEvents += 1;
+          acceptedText = textOf();
+          updateSend();
+        } else {
+          scheduleReactReconcile();
+        }
+      };
       if (editor) {
-        editor.addEventListener('beforeinput', updateSend);
-        editor.addEventListener('input', updateSend);
+        editor.addEventListener('beforeinput', handleBeforeInput);
+        editor.addEventListener('input', handleInput);
         editor.addEventListener('change', updateSend);
       }
 
@@ -146,6 +198,7 @@ export function createGrokFixture(options: GrokFixtureOptions = {}): string {
         setTimeout(() => {
           window.__sendClicks += 1;
           window.__submittedText = submittedText;
+          acceptedText = '';
           if ('value' in editor) editor.value = '';
           else editor.innerHTML = '<p><br /></p>';
           updateSend();
