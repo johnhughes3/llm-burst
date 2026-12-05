@@ -40,6 +40,8 @@ The full local gate runs the build, type checks, lint, and Playwright tests:
 pnpm verify
 ```
 
+The dispatch tests load the unpacked extension into a fresh Chrome for Testing profile. They use OpenSSL to create a temporary certificate and serve all four provider fixtures on loopback. They run without provider accounts or internet access.
+
 Run the dependency security audit separately:
 
 ```bash

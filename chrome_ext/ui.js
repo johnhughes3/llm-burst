@@ -330,7 +330,8 @@ function createSendButton(mode) {
   
   return createElement('button', {
     className: 'send-button',
-    id: 'sendButton'
+    id: 'sendButton',
+    disabled: true
   }, [
     createElement('span', { className: 'send-button__arrow', 'aria-hidden': 'true' }, ['➤']),
     createElement('span', { id: 'sendButtonText' }, ['Send']),
