@@ -18,6 +18,14 @@ import { createGeminiFixture } from './fixtures/geminiPage.js';
 import { serveProviderSites } from './fixtures/providerSites.js';
 import { createGrokFixture } from './fixtures/grokPage.js';
 
+// Each test launches a real persistent Chrome profile, an MV3 service worker,
+// and one or more loopback HTTPS provider pages. Keep this file in the normal
+// (one-at-a-time) scheduler so those profiles do not compete with each other
+// or with the injector suites for the worker's browser/process budget. The
+// 90-second test budget covers startup plus the existing bounded dispatch
+// waits; it does not change any assertion deadline.
+test.describe.configure({ mode: 'default', timeout: 90_000 });
+
 type Provider = 'CHATGPT' | 'CLAUDE' | 'GEMINI' | 'GROK';
 
 interface SessionStorage {
