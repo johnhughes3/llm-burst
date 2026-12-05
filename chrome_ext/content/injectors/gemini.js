@@ -358,28 +358,52 @@
     }
   }
 
-  function hasSubmissionEvidence(editor) {
+  const SUBMISSION_INDICATOR_PATTERN = /^(?:(?:start|begin|confirm)(?:ing)?\s+(?:deep\s+)?research|(?:stop\s+)?(?:generating|researching))(?:[.…]+)?$/i;
+
+  function visibleSubmissionIndicators() {
+    const indicators = new Set();
+    const selector = 'button, [role="button"], [role="status"], [role="progressbar"], [aria-live]';
+    for (const element of document.querySelectorAll(selector)) {
+      if (!(element instanceof HTMLElement) || !visible(element)) continue;
+      const label = normalizeWhitespace(element.getAttribute('aria-label') || '');
+      const text = normalizeWhitespace(element.textContent || '');
+      if (!SUBMISSION_INDICATOR_PATTERN.test(label) && !SUBMISSION_INDICATOR_PATTERN.test(text)) continue;
+      const identity = element.id || element.getAttribute('data-testid') || '';
+      indicators.add(`${element.tagName}:${identity}:${label}:${text}`);
+    }
+    return indicators;
+  }
+
+  function hasSubmissionEvidence(
+    editor,
+    { acceptedButton = null, beforeIndicators = new Set() } = {},
+  ) {
     if (editor instanceof HTMLElement && editorTextMatches(editor, '')) return true;
 
-    const bodyText = normalizeWhitespace(document.body?.innerText || document.body?.textContent || '');
-    return /\b(start|begin|confirm)\s+(deep\s+)?research\b/i.test(bodyText) ||
-      /\b(generating|researching|stop generating)\b/i.test(bodyText);
+    // Provider status must be a newly visible, targeted control. Do not inspect
+    // document.body text: a prior answer or the user's prompt can contain words
+    // such as "generating" or "start research" without a submission occurring.
+    const currentIndicators = visibleSubmissionIndicators();
+    for (const indicator of currentIndicators) {
+      if (!beforeIndicators.has(indicator)) return true;
+    }
+
+    // A disabled transition on the exact button that was enabled before the
+    // click is a positive composer-control transition. A disabled button on the
+    // keyboard path is not evidence because that was the initial state.
+    if (acceptedButton instanceof HTMLElement && isDisabled(acceptedButton)) return true;
+    return false;
   }
 
   async function waitForSubmissionAccepted(
     editor,
     timeout = 2500,
     interval = 120,
-    { acceptedButton = null } = {},
+    { acceptedButton = null, beforeIndicators = new Set() } = {},
   ) {
     try {
       await waitUntil(() => {
-        if (hasSubmissionEvidence(editor)) return true;
-        // A send button becoming disabled is useful evidence only for the
-        // exact button that was known to be enabled before this click. On the
-        // keyboard fallback path an absent/disabled button is the initial
-        // condition, not proof that the message was submitted.
-        if (acceptedButton instanceof HTMLElement && isDisabled(acceptedButton)) return true;
+        if (hasSubmissionEvidence(editor, { acceptedButton, beforeIndicators })) return true;
         return null;
       }, timeout, interval);
       return true;
@@ -390,18 +414,20 @@
 
   async function clickSendButton(sendButton, editor) {
     if (!(sendButton instanceof HTMLElement)) return false;
+    if (isDisabled(sendButton)) return false;
     try { sendButton.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+    const beforeIndicators = visibleSubmissionIndicators();
     await wait(40);
     simulateButtonClick(sendButton);
-    await wait(250);
-    if (await waitForSubmissionAccepted(editor, 1500, 120, { acceptedButton: sendButton })) return true;
-
-    try { sendButton.click(); } catch {}
-    await wait(250);
-    return waitForSubmissionAccepted(editor, 2500, 120, { acceptedButton: sendButton });
+    // A provider click is intentionally single-shot. Retrying here can submit
+    // the same prompt twice when the provider's receipt is delayed.
+    return waitForSubmissionAccepted(editor, 2500, 120, {
+      acceptedButton: sendButton,
+      beforeIndicators,
+    });
   }
 
-  async function triggerKeyboardSendFallback(editor) {
+  async function triggerKeyboardSendFallback(editor, beforeIndicators = new Set()) {
     const target =
       (editor && editor.isConnected ? editor : document.activeElement) ||
       document.body ||
@@ -420,7 +446,7 @@
         /* ignore */
       }
       await wait(200);
-      if (hasSubmissionEvidence(editor)) return true;
+      if (hasSubmissionEvidence(editor, { beforeIndicators })) return true;
     }
     return false;
   }
@@ -692,14 +718,20 @@
       if (accepted) {
         return { ok: true, warnings };
       }
-      warnings.push('Gemini send button click did not appear to submit the prompt; attempting keyboard fallback');
+      warnings.push('Gemini send button click did not appear to submit the prompt; keyboard fallback was not attempted');
+      return {
+        ok: false,
+        error: 'Gemini send action could not be confirmed',
+        warnings,
+      };
     }
 
-    if (!sendButton) {
-      warnings.push('Gemini send button not found or disabled; attempting keyboard fallback');
-    }
-    const keyboardSent = await triggerKeyboardSendFallback(editor);
-    const keyboardAccepted = keyboardSent && await waitForSubmissionAccepted(editor, 2500);
+    warnings.push('Gemini send button not found or disabled; attempting keyboard fallback');
+    const beforeIndicators = visibleSubmissionIndicators();
+    const keyboardSent = await triggerKeyboardSendFallback(editor, beforeIndicators);
+    const keyboardAccepted = keyboardSent && await waitForSubmissionAccepted(editor, 2500, 120, {
+      beforeIndicators,
+    });
     if (!keyboardAccepted) {
       warnings.push('Gemini keyboard fallback did not confirm message submission');
       return {

@@ -423,16 +423,36 @@ test.describe('Gemini injector', () => {
 
   test('does not report success when the send control is a no-op', async ({ page }) => {
     await loadGeminiInjector(page, { variant: 'legacy', submitOnSendClick: false });
+    await page.evaluate(() => {
+      const oldConversation = document.createElement('p');
+      oldConversation.textContent = 'The previous answer is still generating; start research was discussed earlier.';
+      document.body.prepend(oldConversation);
+    });
 
     const result = await page.evaluate(async () => {
-      return window.llmBurst.injectors.GEMINI.followup({ prompt: 'No-op follow-up' });
+      return window.llmBurst.injectors.GEMINI.followup({ prompt: 'No-op follow-up mentioning generating' });
     });
 
     expect(result.ok).toBe(false);
     expect(result.error).toBe('Gemini send action could not be confirmed');
-    expect(result.warnings).toContain('Gemini keyboard fallback did not confirm message submission');
+    expect(result.warnings).toContain(
+      'Gemini send button click did not appear to submit the prompt; keyboard fallback was not attempted',
+    );
     expect(await page.evaluate(() => window.__sendClicks)).toBe(0);
-    expect(await page.evaluate(() => window.__lastComposerText)).toContain('No-op follow-up');
+    expect(await page.evaluate(() => window.__lastComposerText)).toContain('No-op follow-up mentioning generating');
+  });
+
+  test('waits for a delayed send receipt without clicking twice', async ({ page }) => {
+    await loadGeminiInjector(page, { variant: 'legacy', sendReceiptDelayMs: 700 });
+
+    const result = await page.evaluate(async () => {
+      return window.llmBurst.injectors.GEMINI.followup({ prompt: 'Delayed Gemini receipt' });
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.warnings).toEqual([]);
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
+    expect(await page.evaluate(() => window.__lastComposerText)).toContain('Delayed Gemini receipt');
   });
 
   test('follow-up uses textarea editor', async ({ page }) => {

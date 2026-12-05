@@ -7,6 +7,7 @@ export interface GeminiFixtureOptions {
   includeTemporaryChat?: boolean;
   temporaryChatInitiallyActive?: boolean;
   submitOnSendClick?: boolean;
+  sendReceiptDelayMs?: number;
 }
 
 const defaultOptions: Required<GeminiFixtureOptions> = {
@@ -16,6 +17,7 @@ const defaultOptions: Required<GeminiFixtureOptions> = {
   includeTemporaryChat: false,
   temporaryChatInitiallyActive: false,
   submitOnSendClick: true,
+  sendReceiptDelayMs: 0,
 };
 
 function renderToolbar(
@@ -69,6 +71,7 @@ function renderFixtureScript(
   editorExpression: string,
   temporaryChatInitiallyActive: boolean,
   submitOnSendClick: boolean,
+  sendReceiptDelayMs: number,
 ): string {
   return `
       const editor = ${editorExpression};
@@ -194,31 +197,33 @@ function renderFixtureScript(
       if (${submitOnSendClick ? 'true' : 'false'}) sendButton.addEventListener('click', () => {
         const text = editor.value || editor.innerText || editor.textContent || '';
         if (!text.trim()) return;
-        window.__sendClicks += 1;
-        window.__lastComposerText = text;
-        if ('value' in editor) {
-          editor.value = '';
-        } else {
-          editor.innerHTML = '<p><br></p>';
-        }
-        sendButton.setAttribute('aria-disabled', 'true');
-        sendButton.setAttribute('disabled', '');
-        sendButton.classList.add('disabled');
-        if (window.__deepResearchEnabled) {
-          const existing = document.getElementById('start-research-button');
-          if (!existing) {
-            setTimeout(() => {
-              const button = document.createElement('button');
-              button.type = 'button';
-              button.id = 'start-research-button';
-              button.textContent = 'Start research';
-              button.addEventListener('click', () => {
-                window.__researchStarted += 1;
-              });
-              document.body.appendChild(button);
-            }, 250);
+        setTimeout(() => {
+          window.__sendClicks += 1;
+          window.__lastComposerText = text;
+          if ('value' in editor) {
+            editor.value = '';
+          } else {
+            editor.innerHTML = '<p><br></p>';
           }
-        }
+          sendButton.setAttribute('aria-disabled', 'true');
+          sendButton.setAttribute('disabled', '');
+          sendButton.classList.add('disabled');
+          if (window.__deepResearchEnabled) {
+            const existing = document.getElementById('start-research-button');
+            if (!existing) {
+              setTimeout(() => {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.id = 'start-research-button';
+                button.textContent = 'Start research';
+                button.addEventListener('click', () => {
+                  window.__researchStarted += 1;
+                });
+                document.body.appendChild(button);
+              }, 250);
+            }
+          }
+        }, ${Math.max(0, Math.round(sendReceiptDelayMs))});
       });`;
 }
 
@@ -227,6 +232,7 @@ function renderLegacyFixture(
   includeTemporaryChat: boolean,
   temporaryChatInitiallyActive: boolean,
   submitOnSendClick: boolean,
+  sendReceiptDelayMs: number,
 ): string {
   return `<!DOCTYPE html>
 <html lang="en">
@@ -244,7 +250,7 @@ function renderLegacyFixture(
     <div id="gemini-editor" class="ql-editor" contenteditable="true" role="textbox" aria-label="Ask Gemini"><p><br /></p></div>
     <button id="send-button" class="send-button" type="button" aria-label="Send message" aria-disabled="true" disabled>Send</button>
     <script type="module">
-${renderFixtureScript("document.getElementById('gemini-editor')", temporaryChatInitiallyActive, submitOnSendClick)}
+${renderFixtureScript("document.getElementById('gemini-editor')", temporaryChatInitiallyActive, submitOnSendClick, sendReceiptDelayMs)}
     </script>
   </body>
 </html>`;
@@ -256,6 +262,7 @@ function renderModernFixture(
   includeTemporaryChat: boolean,
   temporaryChatInitiallyActive: boolean,
   submitOnSendClick: boolean,
+  sendReceiptDelayMs: number,
 ): string {
   const hiddenLegacyEditor = includeHiddenLegacyEditor
     ? '<div class="ql-editor" style="display:none" contenteditable="true"></div>'
@@ -285,7 +292,7 @@ function renderModernFixture(
     ><p><br /></p></div>
     <button id="send-button" type="button" data-testid="send-button" aria-label="Send message" aria-disabled="true" disabled>Send</button>
     <script type="module">
-${renderFixtureScript("document.getElementById('gemini-modern-editor')", temporaryChatInitiallyActive, submitOnSendClick)}
+${renderFixtureScript("document.getElementById('gemini-modern-editor')", temporaryChatInitiallyActive, submitOnSendClick, sendReceiptDelayMs)}
     </script>
   </body>
 </html>`;
@@ -296,6 +303,7 @@ function renderTextareaFixture(
   includeTemporaryChat: boolean,
   temporaryChatInitiallyActive: boolean,
   submitOnSendClick: boolean,
+  sendReceiptDelayMs: number,
 ): string {
   return `<!DOCTYPE html>
 <html lang="en">
@@ -313,7 +321,7 @@ function renderTextareaFixture(
     <textarea id="gemini-textarea" aria-label="Ask Gemini"></textarea>
     <button id="send-button" type="submit" aria-label="Send message" aria-disabled="true" disabled>Send</button>
     <script type="module">
-${renderFixtureScript("document.getElementById('gemini-textarea')", temporaryChatInitiallyActive, submitOnSendClick)}
+${renderFixtureScript("document.getElementById('gemini-textarea')", temporaryChatInitiallyActive, submitOnSendClick, sendReceiptDelayMs)}
     </script>
   </body>
 </html>`;
@@ -332,6 +340,7 @@ export function createGeminiFixture(options: GeminiFixtureOptions = {}): string 
       merged.includeTemporaryChat,
       merged.temporaryChatInitiallyActive,
       merged.submitOnSendClick,
+      merged.sendReceiptDelayMs,
     );
   }
 
@@ -341,6 +350,7 @@ export function createGeminiFixture(options: GeminiFixtureOptions = {}): string 
       merged.includeTemporaryChat,
       merged.temporaryChatInitiallyActive,
       merged.submitOnSendClick,
+      merged.sendReceiptDelayMs,
     );
   }
 
@@ -349,5 +359,6 @@ export function createGeminiFixture(options: GeminiFixtureOptions = {}): string 
     merged.includeTemporaryChat,
     merged.temporaryChatInitiallyActive,
     merged.submitOnSendClick,
+    merged.sendReceiptDelayMs,
   );
 }
