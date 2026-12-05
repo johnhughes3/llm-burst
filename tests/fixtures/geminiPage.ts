@@ -4,20 +4,44 @@ export interface GeminiFixtureOptions {
   variant?: GeminiFixtureVariant;
   includeHiddenLegacyEditor?: boolean;
   includeDeepResearchTool?: boolean;
+  includeTemporaryChat?: boolean;
+  temporaryChatInitiallyActive?: boolean;
+  submitOnSendClick?: boolean;
 }
 
 const defaultOptions: Required<GeminiFixtureOptions> = {
   variant: 'legacy',
   includeHiddenLegacyEditor: false,
   includeDeepResearchTool: false,
+  includeTemporaryChat: false,
+  temporaryChatInitiallyActive: false,
+  submitOnSendClick: true,
 };
 
-function renderToolbar(includeDeepResearchTool: boolean): string {
+function renderToolbar(
+  includeDeepResearchTool: boolean,
+  includeTemporaryChat: boolean,
+  temporaryChatInitiallyActive: boolean,
+): string {
   const deepResearchButton = includeDeepResearchTool
     ? '<button type="button" id="deep-research-button" class="toolbox-drawer-item-list-button" aria-label="Deep Research">Deep Research</button>'
     : '';
+  const temporaryChatMenu = includeTemporaryChat
+    ? `<button
+          type="button"
+          id="temporary-chat-button"
+          class="temp-chat-button"
+          aria-label="${temporaryChatInitiallyActive ? 'Disable' : 'Start'} Temporary chat"
+          aria-pressed="${temporaryChatInitiallyActive ? 'true' : 'false'}"
+        >Temporary chat</button>`
+    : '';
+  const temporaryChatToolbar = includeTemporaryChat
+    ? `<button type="button" id="main-menu-button" class="main-menu-button" aria-label="Main menu">Menu</button>
+      <div id="main-menu" hidden>${temporaryChatMenu}</div>`
+    : '';
 
   return `
+    <div class="main-toolbar">${temporaryChatToolbar}</div>
     <div class="toolbar">
       <button id="tools-button" class="toolbox-drawer-button" aria-label="Tools">Tools</button>
       <div id="tool-drawer" hidden>
@@ -41,7 +65,11 @@ function renderToolbar(includeDeepResearchTool: boolean): string {
     </div>`;
 }
 
-function renderFixtureScript(editorExpression: string): string {
+function renderFixtureScript(
+  editorExpression: string,
+  temporaryChatInitiallyActive: boolean,
+  submitOnSendClick: boolean,
+): string {
   return `
       const editor = ${editorExpression};
       const sendButton = document.getElementById('send-button');
@@ -49,6 +77,9 @@ function renderFixtureScript(editorExpression: string): string {
       const toolDrawer = document.getElementById('tool-drawer');
       const canvasButton = document.getElementById('canvas-button');
       const deepResearchButton = document.getElementById('deep-research-button');
+      const mainMenuButton = document.getElementById('main-menu-button');
+      const mainMenu = document.getElementById('main-menu');
+      const temporaryChatButton = document.getElementById('temporary-chat-button');
       const modelButton = document.getElementById('model-button');
       const modelMenu = document.getElementById('model-menu');
       const thinkingLevelButton = document.getElementById('thinking-level-button');
@@ -63,6 +94,12 @@ function renderFixtureScript(editorExpression: string): string {
       window.__modelClicks = [];
       window.__thinkingClicks = [];
       window.__researchStarted = 0;
+      window.__temporaryChatEnabled = ${temporaryChatInitiallyActive ? 'true' : 'false'};
+      window.__temporaryChatClicks = 0;
+
+      if (window.__temporaryChatEnabled) {
+        document.body.dataset.temporaryChat = 'active';
+      }
 
       const updateModelButtonLabel = () => {
         const modelLabel = window.__selectedModel.includes('Pro') ? 'Pro' : window.__selectedModel;
@@ -83,6 +120,28 @@ function renderFixtureScript(editorExpression: string): string {
       toolsButton.addEventListener('click', () => {
         toolDrawer.hidden = false;
       });
+
+      if (mainMenuButton && mainMenu) {
+        mainMenuButton.addEventListener('click', () => {
+          mainMenu.hidden = false;
+        });
+      }
+
+      if (temporaryChatButton) {
+        temporaryChatButton.addEventListener('click', () => {
+          window.__temporaryChatClicks += 1;
+          window.__temporaryChatEnabled = !window.__temporaryChatEnabled;
+          if (window.__temporaryChatEnabled) {
+            document.body.dataset.temporaryChat = 'active';
+            temporaryChatButton.setAttribute('aria-label', 'Disable Temporary chat');
+            temporaryChatButton.setAttribute('aria-pressed', 'true');
+          } else {
+            delete document.body.dataset.temporaryChat;
+            temporaryChatButton.setAttribute('aria-label', 'Start Temporary chat');
+            temporaryChatButton.setAttribute('aria-pressed', 'false');
+          }
+        });
+      }
 
       canvasButton.addEventListener('click', () => {
         window.__canvasEnabled = true;
@@ -132,7 +191,7 @@ function renderFixtureScript(editorExpression: string): string {
         setTimeout(enableSend, 20);
       });
 
-      sendButton.addEventListener('click', () => {
+      if (${submitOnSendClick ? 'true' : 'false'}) sendButton.addEventListener('click', () => {
         const text = editor.value || editor.innerText || editor.textContent || '';
         if (!text.trim()) return;
         window.__sendClicks += 1;
@@ -163,7 +222,12 @@ function renderFixtureScript(editorExpression: string): string {
       });`;
 }
 
-function renderLegacyFixture(includeDeepResearchTool: boolean): string {
+function renderLegacyFixture(
+  includeDeepResearchTool: boolean,
+  includeTemporaryChat: boolean,
+  temporaryChatInitiallyActive: boolean,
+  submitOnSendClick: boolean,
+): string {
   return `<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -176,17 +240,23 @@ function renderLegacyFixture(includeDeepResearchTool: boolean): string {
     </style>
   </head>
   <body data-variant="legacy">
-    ${renderToolbar(includeDeepResearchTool)}
+    ${renderToolbar(includeDeepResearchTool, includeTemporaryChat, temporaryChatInitiallyActive)}
     <div id="gemini-editor" class="ql-editor" contenteditable="true" role="textbox" aria-label="Ask Gemini"><p><br /></p></div>
     <button id="send-button" class="send-button" type="button" aria-label="Send message" aria-disabled="true" disabled>Send</button>
     <script type="module">
-${renderFixtureScript("document.getElementById('gemini-editor')")}
+${renderFixtureScript("document.getElementById('gemini-editor')", temporaryChatInitiallyActive, submitOnSendClick)}
     </script>
   </body>
 </html>`;
 }
 
-function renderModernFixture(includeHiddenLegacyEditor: boolean, includeDeepResearchTool: boolean): string {
+function renderModernFixture(
+  includeHiddenLegacyEditor: boolean,
+  includeDeepResearchTool: boolean,
+  includeTemporaryChat: boolean,
+  temporaryChatInitiallyActive: boolean,
+  submitOnSendClick: boolean,
+): string {
   const hiddenLegacyEditor = includeHiddenLegacyEditor
     ? '<div class="ql-editor" style="display:none" contenteditable="true"></div>'
     : '';
@@ -203,7 +273,7 @@ function renderModernFixture(includeHiddenLegacyEditor: boolean, includeDeepRese
     </style>
   </head>
   <body data-variant="modern">
-    ${renderToolbar(includeDeepResearchTool)}
+    ${renderToolbar(includeDeepResearchTool, includeTemporaryChat, temporaryChatInitiallyActive)}
     ${hiddenLegacyEditor}
     <div
       id="gemini-modern-editor"
@@ -215,13 +285,18 @@ function renderModernFixture(includeHiddenLegacyEditor: boolean, includeDeepRese
     ><p><br /></p></div>
     <button id="send-button" type="button" data-testid="send-button" aria-label="Send message" aria-disabled="true" disabled>Send</button>
     <script type="module">
-${renderFixtureScript("document.getElementById('gemini-modern-editor')")}
+${renderFixtureScript("document.getElementById('gemini-modern-editor')", temporaryChatInitiallyActive, submitOnSendClick)}
     </script>
   </body>
 </html>`;
 }
 
-function renderTextareaFixture(includeDeepResearchTool: boolean): string {
+function renderTextareaFixture(
+  includeDeepResearchTool: boolean,
+  includeTemporaryChat: boolean,
+  temporaryChatInitiallyActive: boolean,
+  submitOnSendClick: boolean,
+): string {
   return `<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -234,11 +309,11 @@ function renderTextareaFixture(includeDeepResearchTool: boolean): string {
     </style>
   </head>
   <body data-variant="textarea">
-    ${renderToolbar(includeDeepResearchTool)}
+    ${renderToolbar(includeDeepResearchTool, includeTemporaryChat, temporaryChatInitiallyActive)}
     <textarea id="gemini-textarea" aria-label="Ask Gemini"></textarea>
     <button id="send-button" type="submit" aria-label="Send message" aria-disabled="true" disabled>Send</button>
     <script type="module">
-${renderFixtureScript("document.getElementById('gemini-textarea')")}
+${renderFixtureScript("document.getElementById('gemini-textarea')", temporaryChatInitiallyActive, submitOnSendClick)}
     </script>
   </body>
 </html>`;
@@ -251,12 +326,28 @@ export function createGeminiFixture(options: GeminiFixtureOptions = {}): string 
   };
 
   if (merged.variant === 'modern') {
-    return renderModernFixture(merged.includeHiddenLegacyEditor, merged.includeDeepResearchTool);
+    return renderModernFixture(
+      merged.includeHiddenLegacyEditor,
+      merged.includeDeepResearchTool,
+      merged.includeTemporaryChat,
+      merged.temporaryChatInitiallyActive,
+      merged.submitOnSendClick,
+    );
   }
 
   if (merged.variant === 'textarea') {
-    return renderTextareaFixture(merged.includeDeepResearchTool);
+    return renderTextareaFixture(
+      merged.includeDeepResearchTool,
+      merged.includeTemporaryChat,
+      merged.temporaryChatInitiallyActive,
+      merged.submitOnSendClick,
+    );
   }
 
-  return renderLegacyFixture(merged.includeDeepResearchTool);
+  return renderLegacyFixture(
+    merged.includeDeepResearchTool,
+    merged.includeTemporaryChat,
+    merged.temporaryChatInitiallyActive,
+    merged.submitOnSendClick,
+  );
 }

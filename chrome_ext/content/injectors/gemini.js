@@ -358,15 +358,28 @@
     }
   }
 
-  async function waitForSubmissionAccepted(editor, timeout = 2500, interval = 120) {
+  function hasSubmissionEvidence(editor) {
+    if (editor instanceof HTMLElement && editorTextMatches(editor, '')) return true;
+
+    const bodyText = normalizeWhitespace(document.body?.innerText || document.body?.textContent || '');
+    return /\b(start|begin|confirm)\s+(deep\s+)?research\b/i.test(bodyText) ||
+      /\b(generating|researching|stop generating)\b/i.test(bodyText);
+  }
+
+  async function waitForSubmissionAccepted(
+    editor,
+    timeout = 2500,
+    interval = 120,
+    { acceptedButton = null } = {},
+  ) {
     try {
       await waitUntil(() => {
-        const candidate = findSendButtonCandidate({ requireEnabled: false });
-        if (editor instanceof HTMLElement && editorTextMatches(editor, '')) return true;
-        if (!candidate || isDisabled(candidate)) return true;
-        const bodyText = normalizeWhitespace(document.body?.innerText || document.body?.textContent || '');
-        if (/\b(start|begin|confirm)\s+(deep\s+)?research\b/i.test(bodyText)) return true;
-        if (/\b(generating|researching|thinking|stop generating)\b/i.test(bodyText)) return true;
+        if (hasSubmissionEvidence(editor)) return true;
+        // A send button becoming disabled is useful evidence only for the
+        // exact button that was known to be enabled before this click. On the
+        // keyboard fallback path an absent/disabled button is the initial
+        // condition, not proof that the message was submitted.
+        if (acceptedButton instanceof HTMLElement && isDisabled(acceptedButton)) return true;
         return null;
       }, timeout, interval);
       return true;
@@ -381,11 +394,11 @@
     await wait(40);
     simulateButtonClick(sendButton);
     await wait(250);
-    if (await waitForSubmissionAccepted(editor, 1500)) return true;
+    if (await waitForSubmissionAccepted(editor, 1500, 120, { acceptedButton: sendButton })) return true;
 
     try { sendButton.click(); } catch {}
     await wait(250);
-    return waitForSubmissionAccepted(editor, 2500);
+    return waitForSubmissionAccepted(editor, 2500, 120, { acceptedButton: sendButton });
   }
 
   async function triggerKeyboardSendFallback(editor) {
@@ -407,13 +420,7 @@
         /* ignore */
       }
       await wait(200);
-      const candidate = findSendButtonCandidate({ requireEnabled: false });
-      if (!candidate || isDisabled(candidate)) {
-        return true;
-      }
-      if (editor instanceof HTMLElement && editorTextMatches(editor, '')) {
-        return true;
-      }
+      if (hasSubmissionEvidence(editor)) return true;
     }
     return false;
   }
@@ -504,25 +511,121 @@
     }
   }
 
+  function hasDeepResearchLabel(element) {
+    if (!(element instanceof HTMLElement)) return false;
+    return /\bdeep[\s_-]*research\b/i.test(getElementLabel(element));
+  }
+
+  function findDeepResearchButton() {
+    const selectors = [
+      'button[aria-label*="deep research" i]',
+      '[role="button"][aria-label*="deep research" i]',
+      '[role="menuitemcheckbox"][aria-label*="deep research" i]',
+      '[role="menuitem"][aria-label*="deep research" i]',
+      '[data-tool-name="deep_research" i]',
+      '[data-tool-name="deep-research" i]',
+      'button.toolbox-drawer-item-list-button',
+    ];
+    const seen = new Set();
+    for (const selector of selectors) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (!(element instanceof HTMLElement) || seen.has(element) || !visible(element)) continue;
+        seen.add(element);
+        if (hasDeepResearchLabel(element)) return element;
+      }
+    }
+
+    return Array.from(document.querySelectorAll(
+      'button, [role="button"], [role="menuitem"], [role="menuitemcheckbox"], [role="option"]',
+    )).find((element) => {
+      if (!(element instanceof HTMLElement) || !visible(element)) return false;
+      if (!hasDeepResearchLabel(element)) return false;
+      const label = getElementLabel(element);
+      return !/\btry again without deep research\b/i.test(label) && !isDisabled(element);
+    }) || null;
+  }
+
+  function isDeepResearchActive() {
+    return Array.from(document.querySelectorAll(
+      'button, [role="button"], [role="menuitem"], [role="menuitemcheckbox"], [aria-label], .toolbox-chip',
+    ))
+      .some((element) => {
+        if (!(element instanceof HTMLElement) || !visible(element) || !hasDeepResearchLabel(element)) {
+          return false;
+        }
+        const label = getElementLabel(element);
+        return /\bdeselect\s+deep[\s-]*research\b/i.test(label) ||
+          element.getAttribute('aria-pressed') === 'true' ||
+          element.getAttribute('aria-checked') === 'true' ||
+          element.classList.contains('selected') ||
+          element.classList.contains('active');
+      });
+  }
+
+  function findMoreToolsMenuItem() {
+    return findClickableByLabel(/\bmore\s+tools\b/i, { allowTextFallback: true });
+  }
+
+  async function expandMoreToolsMenu() {
+    const moreTools = findMoreToolsMenuItem();
+    if (!(moreTools instanceof HTMLElement)) return false;
+
+    const isExpanded = () =>
+      moreTools.getAttribute('aria-expanded') === 'true' ||
+      !!findDeepResearchButton();
+    if (isExpanded()) return true;
+
+    try {
+      moreTools.focus({ preventScroll: true });
+    } catch {
+      try { moreTools.focus(); } catch { /* ignore */ }
+    }
+    try {
+      moreTools.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'ArrowRight',
+        code: 'ArrowRight',
+        bubbles: true,
+        cancelable: true,
+      }));
+      moreTools.dispatchEvent(new KeyboardEvent('keyup', {
+        key: 'ArrowRight',
+        code: 'ArrowRight',
+        bubbles: true,
+        cancelable: true,
+      }));
+    } catch {
+      /* ignore */
+    }
+
+    return waitUntil(() => isExpanded(), 1800, 120).catch(() => false);
+  }
+
   async function enableDeepResearch() {
     try {
       console.log('Attempting to enable Deep Research mode on Gemini...');
+
+      if (isDeepResearchActive()) {
+        console.log('Deep Research is already active');
+        return true;
+      }
 
       // Wait for the Tools button to appear (up to 10 seconds)
       let firstButton = null;
       const maxAttempts = 20;
       for (let i = 0; i < maxAttempts; i++) {
-        firstButton = document.querySelector('button.toolbox-drawer-button') ||
-                     document.querySelector('[aria-label*="Tools"]') ||
-                     document.querySelector('[aria-label*="toolbox"]') ||
-                     document.querySelector('[aria-label*="Toolbox"]') ||
-                     document.querySelector('button[jsname*="tool"]') ||
-                     document.querySelector('button.mdc-button.mat-mdc-button-base.toolbox-drawer-button') ||
-                     Array.from(document.querySelectorAll('button')).find(b => {
-                       const ariaLabel = (b.getAttribute('aria-label') || '').toLowerCase();
-                       const text = (b.textContent || '').toLowerCase();
-                       return ariaLabel.includes('tool') || text.includes('tools');
-                     });
+        firstButton = Array.from(document.querySelectorAll([
+          'button.toolbox-drawer-button',
+          '[aria-label*="tools" i]',
+          '[aria-label*="toolbox" i]',
+          'button[jsname*="tool" i]',
+          'button.mdc-button.mat-mdc-button-base.toolbox-drawer-button',
+          'button, [role="button"]',
+        ].join(','))).find((element) => {
+          if (!(element instanceof HTMLElement) || !visible(element)) return false;
+          const ariaLabel = (element.getAttribute('aria-label') || '').toLowerCase();
+          const text = (element.textContent || '').toLowerCase();
+          return ariaLabel.includes('tool') || text.includes('tools');
+        }) || null;
 
         if (firstButton) {
           console.log(`Found Tools button after ${i * 500}ms`);
@@ -539,79 +642,35 @@
       }
 
       console.log('Found toolbox/Tools button, clicking...', firstButton);
-      firstButton.click();
+      simulateButtonClick(firstButton);
 
       // Wait for drawer to open
       await wait(800);
       console.log('Looking for Deep Research button in drawer...');
 
-      // Debug: Log all buttons to help identify the right one
-      const allButtons = Array.from(document.querySelectorAll('button'));
-      console.log('All buttons in drawer:', allButtons.map(b => ({
-        text: b.textContent?.trim(),
-        ariaLabel: b.getAttribute('aria-label'),
-        classes: b.className
-      })));
-
-      // Look for Deep Research button with expanded selectors
-      const secondButton = document.querySelector('button[aria-label*="Deep research"]') ||
-                          document.querySelector('button[aria-label*="Deep Research"]') ||
-                          document.querySelector('button[aria-label*="deep research" i]') ||
-                          document.querySelector('[data-tool-name="deep_research"]') ||
-                          document.querySelector('button.toolbox-drawer-item-list-button') ||
-                          Array.from(document.querySelectorAll('button')).find(b => {
-                            const text = (b.textContent || '').toLowerCase();
-                            const ariaLabel = (b.getAttribute('aria-label') || '').toLowerCase();
-                            return text.includes('deep research') ||
-                                   text.includes('deep-research') ||
-                                   ariaLabel.includes('deep research') ||
-                                   ariaLabel.includes('deep-research');
-                          });
+      let secondButton = findDeepResearchButton();
+      if (!secondButton) {
+        await expandMoreToolsMenu();
+        secondButton = findDeepResearchButton();
+      }
 
       if (!secondButton) {
         console.log('Deep Research button not found in drawer');
-
-        // Fallback: Try any button with Deep Research text
-        const anyButtons = Array.from(document.querySelectorAll('button')).filter(button => {
-          const text = (button.textContent || '').toLowerCase();
-          const ariaLabel = (button.getAttribute('aria-label') || '').toLowerCase();
-          return text.includes('deep research') || ariaLabel.includes('deep research');
-        });
-
-        if (anyButtons.length > 0) {
-          console.log('Found Deep Research button by fallback search, clicking it', anyButtons[0]);
-          anyButtons[0].click();
-          await wait(700);
-          return true;
-        }
-
         console.log('Could not find Deep Research button with any selector');
         return false;
       }
 
       console.log('Found Deep Research button, clicking...', secondButton);
-      secondButton.click();
+      simulateButtonClick(secondButton);
 
-      // Wait and verify activation
-      await wait(700);
-      
-      const deepResearchPill = document.querySelector('button[aria-label*="Deselect Deep Research"]') ||
-                              document.querySelector('[aria-label*="Deep Research"].selected') ||
-                              document.querySelector('.toolbox-chip[aria-label*="Deep Research"]') ||
-                              Array.from(document.querySelectorAll('button')).find(b => {
-                                const text = b.textContent || '';
-                                const ariaLabel = b.getAttribute('aria-label') || '';
-                                return (text.includes('Deep Research') && b.querySelector('img[src*="close"]')) ||
-                                       ariaLabel.includes('Deselect Deep Research');
-                              });
-
-      if (deepResearchPill) {
+      const activated = await waitUntil(() => isDeepResearchActive(), 2500, 120).catch(() => false);
+      if (activated) {
         console.log('✅ Deep Research mode successfully activated on Gemini');
         return true;
-      } else {
-        console.log('⚠️ Deep Research clicked but activation not confirmed');
-        return true; // Still return true as the click happened
       }
+
+      console.log('⚠️ Deep Research clicked but activation not confirmed');
+      return false;
     } catch (error) {
       console.error(`Error enabling Deep Research: ${error}`);
       return false;
@@ -676,6 +735,7 @@
         element.getAttribute('title') || '',
         element.getAttribute('data-model') || '',
         element.getAttribute('data-value') || '',
+        element.getAttribute('data-tool-name') || '',
         element.textContent || '',
       ].join(' ')
     );
@@ -705,6 +765,7 @@
 
     const buttons = Array.from(document.querySelectorAll('button'));
     return buttons.find((button) => {
+      if (!(button instanceof HTMLElement) || !visible(button)) return false;
       const label = getElementLabel(button);
       if (!label || excluded.test(label)) return false;
       return config.selector.test(label);
@@ -988,16 +1049,25 @@
     messageText,
     { preferredModel = 'deepThink', requiredModel = false } = {}
   ) {
+    let modelResult;
     try {
-      const modelResult = await selectPreferredModel(preferredModel, { required: requiredModel });
-      const result = await addTextAndSend(messageText);
-      if (modelResult.warning) {
-        result.warnings = [modelResult.warning, ...(result.warnings || [])];
-      }
-      return result;
+      modelResult = await selectPreferredModel(preferredModel, { required: requiredModel });
     } catch (error) {
-      throw new Error(`Error selecting model: ${error}`);
+      // Model menus are account- and rollout-specific. A missing legacy Pro
+      // or Thinking control must not prevent a prompt from reaching the
+      // current composer; preserve the failure as a warning and continue.
+      modelResult = {
+        ok: false,
+        selected: false,
+        warning: `Gemini model selection unavailable; using the current model (${String(error ?? 'unknown error')})`,
+      };
     }
+
+    const result = await addTextAndSend(messageText);
+    if (modelResult?.warning) {
+      result.warnings = [modelResult.warning, ...(result.warnings || [])];
+    }
+    return result;
   }
 
   async function selectModelAndPasteOnly(messageText, { preferredModel = 'pro' } = {}) {
@@ -1009,7 +1079,13 @@
     }
   }
 
-  async function addTextOnly(messageText) {
+  async function addTextOnly(
+    messageText,
+    {
+      reason = 'Deep Research activation failed',
+      error = 'Gemini Deep Research could not be activated; prompt was pasted but not submitted',
+    } = {},
+  ) {
     const warnings = [];
     const editor = await ensureEditorReady(15000);
     if (!editor) {
@@ -1017,13 +1093,107 @@
     }
 
     await applyTextToEditor(editor, messageText, warnings);
-    warnings.push('Text pasted without submission (Deep Research activation failed)');
-    return { ok: true, warnings, pastedOnly: true, reason: 'Deep Research activation failed' };
+    warnings.push(error);
+    return { ok: false, error, warnings, pastedOnly: true, reason };
+  }
+
+  function geminiAuthenticationError() {
+    const authSelectors = [
+      'input[type="email"]',
+      'input[type="password"]',
+      'form[action*="login" i]',
+      '[data-authentication-required]',
+      '[data-testid="authentication-gate"]',
+      '[data-testid="login-form"]',
+      '[data-testid="sign-in-form"]',
+      '[role="dialog"] [aria-label*="sign in" i]',
+      '[role="dialog"] [aria-label*="log in" i]',
+    ];
+    if (Array.from(document.querySelectorAll(authSelectors.join(','))).some((element) => {
+      return element instanceof HTMLElement && visible(element);
+    })) {
+      return 'Gemini sign-in is required before submitting a prompt';
+    }
+
+    if (/^(?:sign|log)\s+in\b/i.test(String(document.title || '').trim())) {
+      return 'Gemini sign-in is required before submitting a prompt';
+    }
+
+    return null;
+  }
+
+  function isTemporaryChatActive() {
+    const body = document.body;
+    if (body?.dataset?.incognito === 'active' || body?.dataset?.temporaryChat === 'active') {
+      return true;
+    }
+
+    const activeSelectors = [
+      '.temp-chat-active',
+      '[aria-pressed="true"][aria-label*="temporary" i]',
+      '[aria-checked="true"][aria-label*="temporary" i]',
+      '[data-state="active"][aria-label*="temporary" i]',
+      '[data-testid*="temporary" i][data-state="active"]',
+    ];
+    if (activeSelectors.some((selector) => document.querySelector(selector))) return true;
+
+    const indicators = Array.from(document.querySelectorAll(
+      'button, [role="button"], [role="menuitem"], [aria-label], [data-testid]',
+    ));
+    return indicators.some((element) => {
+      if (!(element instanceof HTMLElement) || !visible(element)) return false;
+      const label = getElementLabel(element);
+      return /\b(?:temporary\s+chat\s+(?:is\s+)?on|turn\s+off\s+temporary\s+chat|disable\s+temporary\s+chat|exit\s+temporary\s+chat)\b/i.test(label);
+    });
+  }
+
+  function findTemporaryChatButton() {
+    const selectors = [
+      'button.temp-chat-button',
+      '[class*="temp-chat-button"]',
+      'button[aria-label*="temporary" i]',
+      '[role="button"][aria-label*="temporary" i]',
+      '[data-testid*="temporary" i]',
+    ];
+    for (const selector of selectors) {
+      const element = Array.from(document.querySelectorAll(selector)).find((candidate) => {
+        if (!(candidate instanceof HTMLElement) || !visible(candidate) || isDisabled(candidate)) return false;
+        const label = getElementLabel(candidate);
+        return /\btemporary\b/i.test(label) && !/\b(?:exit|disable|turn\s+off)\b/i.test(label);
+      });
+      if (element instanceof HTMLElement) return element;
+    }
+
+    return Array.from(document.querySelectorAll('button, [role="button"]')).find((element) => {
+      if (!(element instanceof HTMLElement) || !visible(element) || isDisabled(element)) return false;
+      const label = getElementLabel(element);
+      return /\btemporary\b/i.test(label) && !/\b(?:exit|disable|turn\s+off)\b/i.test(label);
+    }) || null;
   }
 
   async function enableTemporaryChat() {
     try {
       console.log('Attempting to enable Temporary/Incognito chat mode on Gemini...');
+
+      if (isTemporaryChatActive()) {
+        console.log('Temporary/Incognito chat is already active');
+        return true;
+      }
+
+      // New Gemini layouts expose the privacy control directly beside the
+      // composer. Prefer it over the older main-menu sequence.
+      const directTempChatButton = findTemporaryChatButton();
+      if (directTempChatButton) {
+        console.log('Clicking visible Temporary chat control...', directTempChatButton);
+        simulateButtonClick(directTempChatButton);
+        const activated = await waitUntil(() => isTemporaryChatActive(), 4000, 120).catch(() => false);
+        if (activated) {
+          console.log('✅ Temporary/Incognito chat successfully activated on Gemini');
+          return true;
+        }
+        console.log('⚠️ Visible Temporary chat control did not confirm activation');
+        return false;
+      }
 
       // Step 1: First click the main menu button
       console.log('Looking for main menu button...');
@@ -1031,13 +1201,12 @@
       const maxMenuAttempts = 10;
 
       for (let i = 0; i < maxMenuAttempts; i++) {
-        mainMenuButton = document.querySelector('button.main-menu-button') ||
-                        document.querySelector('button.mdc-icon-button.mat-mdc-icon-button.mat-mdc-button-base.mat-mdc-tooltip-trigger.main-menu-button') ||
-                        document.querySelector('[class*="main-menu-button"]') ||
-                        Array.from(document.querySelectorAll('button')).find(b => {
-                          const classList = b.className || '';
-                          return classList.includes('main-menu-button');
-                        });
+        mainMenuButton = Array.from(document.querySelectorAll([
+          'button.main-menu-button',
+          '[class*="main-menu-button"]',
+          'button[aria-label*="main menu" i]',
+          '[role="button"][aria-label*="main menu" i]',
+        ].join(','))).find((element) => element instanceof HTMLElement && visible(element)) || null;
 
         if (mainMenuButton) {
           console.log(`Found main menu button after ${i * 200}ms`);
@@ -1054,7 +1223,7 @@
       }
 
       console.log('Clicking main menu button...', mainMenuButton);
-      mainMenuButton.click();
+      simulateButtonClick(mainMenuButton);
 
       // Wait for menu to open
       await wait(500);
@@ -1065,21 +1234,7 @@
       const maxTempAttempts = 10;
 
       for (let i = 0; i < maxTempAttempts; i++) {
-        // Try multiple selectors for the temp chat button
-        tempChatButton = document.querySelector('button.temp-chat-button') ||
-                        document.querySelector('button.mdc-icon-button.mat-mdc-icon-button.mat-mdc-button-base.mat-mdc-tooltip-trigger.temp-chat-button') ||
-                        document.querySelector('[class*="temp-chat-button"]') ||
-                        document.querySelector('button[aria-label="Temporary chat"]') ||
-                        document.querySelector('button[aria-label*="Temporary"]') ||
-                        document.querySelector('[aria-label*="temporary" i]') ||
-                        Array.from(document.querySelectorAll('button')).find(b => {
-                          const text = (b.textContent || '').toLowerCase();
-                          const ariaLabel = (b.getAttribute('aria-label') || '').toLowerCase();
-                          const classList = b.className || '';
-                          return text.includes('temporary') ||
-                                 ariaLabel.includes('temporary') ||
-                                 classList.includes('temp-chat');
-                        });
+        tempChatButton = findTemporaryChatButton();
 
         if (tempChatButton) {
           console.log(`Found Temporary chat button after ${i * 200}ms`);
@@ -1100,42 +1255,16 @@
       }
 
       console.log('Found Temporary chat button, clicking it', tempChatButton);
-      tempChatButton.click();
+      simulateButtonClick(tempChatButton);
 
-      // Wait a bit to verify it was activated
-      await wait(1000);
-      
-      // Check if temporary chat is active (button might change appearance or a new indicator appears)
-      const isActive = document.querySelector('.temp-chat-active') ||
-                      document.querySelector('[aria-pressed="true"].temp-chat-button') ||
-                      window.location.href.includes('temp') ||
-                      Array.from(document.querySelectorAll('*')).find(el => {
-                        const text = (el.textContent || '').toLowerCase();
-                        return text.includes('temporary chat is on') || 
-                               text.includes('incognito mode') ||
-                               text.includes('temporary conversation');
-                      });
-
-      if (isActive) {
+      const activated = await waitUntil(() => isTemporaryChatActive(), 4000, 120).catch(() => false);
+      if (activated) {
         console.log('✅ Temporary/Incognito chat successfully activated on Gemini');
         return true;
-      } else {
-        console.log('⚠️ Temporary chat button clicked, waiting longer to verify...');
-        
-        // Give it more time and check again
-        await wait(1500);
-        
-        const isActiveRetry = window.location.href.includes('temp') ||
-                             document.body.textContent.toLowerCase().includes('temporary');
-        
-        if (isActiveRetry) {
-          console.log('✅ Temporary/Incognito chat activated after additional wait');
-          return true;
-        } else {
-          console.log('⚠️ Temporary chat activation status still unclear, proceeding anyway');
-          return true; // Return true since we clicked it
-        }
       }
+
+      console.log('⚠️ Temporary chat activation could not be confirmed');
+      return false;
     } catch (error) {
       console.error(`Error enabling Temporary chat: ${error}`);
       return false;
@@ -1145,7 +1274,7 @@
   async function waitForAndClickResearchConfirm() {
     try {
       console.log('Starting to wait for Deep Research confirm button...');
-      const maxAttempts = 120; // 60 seconds (120 * 500ms)
+      const maxAttempts = 30; // 15 seconds (30 * 500ms)
 
       for (let i = 0; i < maxAttempts; i++) {
         // Look for the confirm button with multiple selectors
@@ -1179,7 +1308,7 @@
         await wait(500);
       }
 
-      console.log('Deep Research confirm button did not appear within 60 seconds');
+      console.log('Deep Research confirm button did not appear within 15 seconds');
       return false;
     } catch (error) {
       console.log('Error while waiting for Deep Research confirm button:', error);
@@ -1187,9 +1316,19 @@
     }
   }
 
-  async function automateGeminiChat(messageText, enableResearch, enableIncognito, runtimeOptions = {}) {
+  async function automateGeminiChat(messageText, enableResearch, enableIncognito) {
     try {
-      let isResearchMode = false;
+      const warnings = [];
+      const addWarnings = (result) => {
+        if (warnings.length > 0) {
+          result.warnings = [...warnings, ...(result.warnings || [])];
+        }
+        return result;
+      };
+
+      const authenticationError = geminiAuthenticationError();
+      if (authenticationError) throw new Error(authenticationError);
+
       // Step 1: Check if we need to enable Temporary Chat (incognito) first
       if (enableIncognito === 'Yes') {
         console.log('Incognito mode requested, will enable Temporary chat first');
@@ -1197,18 +1336,22 @@
         if (tempChatSuccess) {
           console.log('Temporary chat enabled successfully');
         } else {
-          console.log('Could not enable Temporary chat, continuing anyway');
+          const error = 'Gemini Temporary chat could not be confirmed; submission aborted to protect privacy';
+          console.warn(error);
+          return {
+            ok: false,
+            error,
+            warnings: [error],
+            reason: 'Temporary chat activation failed',
+          };
         }
       }
 
       // Step 2: Check if we need to enable Deep Research or Canvas
       if (enableResearch === 'Yes') {
         console.log('Research mode requested, will enable Deep Research');
-        isResearchMode = true;
         // Enable research before model selection to avoid dropdown conflicts
-        const researchSuccess = runtimeOptions.geminiPreconfiguredResearch
-          ? true
-          : await enableDeepResearch();
+        const researchSuccess = await enableDeepResearch();
 
         if (researchSuccess) {
           // Successfully enabled Deep Research, continue with model selection and submission
@@ -1216,29 +1359,36 @@
             preferredModel: 'pro',
             requiredModel: false,
           });
-          if (isResearchMode) {
-            const confirmed = await waitForAndClickResearchConfirm();
-            if (!confirmed) {
-              result.warnings = [
-                ...(result.warnings || []),
-                'Gemini Deep Research plan was submitted but the Start research button was not confirmed',
-              ];
-            }
+          const confirmed = await waitForAndClickResearchConfirm();
+          if (!confirmed) {
+            result.warnings = [
+              ...(result.warnings || []),
+              'Gemini Deep Research plan was submitted but the Start research button was not confirmed',
+            ];
           }
-          return result;
+          return addWarnings(result);
         }
 
         // Failed to enable Deep Research - paste text but DON'T submit
         console.log('⚠️ Could not enable Deep Research mode. Pasting prompt without submitting.');
-        return await selectModelAndPasteOnly(messageText, { preferredModel: 'pro' });
+        return addWarnings(await selectModelAndPasteOnly(messageText, { preferredModel: 'pro' }));
       } else {
-        console.log('Regular mode requested, will use Gemini Deep Think');
-        return await selectModelAndProceed(messageText, {
+        console.log('Regular mode requested, preferring Gemini Pro Deep Think when available');
+        return addWarnings(await selectModelAndProceed(messageText, {
           preferredModel: 'deepThink',
-          requiredModel: true,
-        });
+          // Model labels and thinking controls vary across Gemini rollouts.
+          // Selection is best effort; the current composer remains usable
+          // when this account exposes a model such as Neon instead.
+          requiredModel: false,
+        }));
       }
     } catch (error) {
+      if (
+        error instanceof Error &&
+        /^(?:Gemini sign-in is required|Gemini requires an authenticated account)/i.test(error.message)
+      ) {
+        throw error;
+      }
       throw new Error(`Error in automation process: ${error}`);
     }
   }
@@ -1246,7 +1396,18 @@
   // ---------------------------------------------------------------------------
   // Ported logic: geminiFollowUpMessage (follow-up)
   // ---------------------------------------------------------------------------
-  async function geminiFollowUpMessage(messageText) {
+  function privateFollowupFailure() {
+    const error = 'Gemini Temporary chat is no longer active; private follow-up aborted';
+    return {
+      ok: false,
+      error,
+      warnings: [error],
+      reason: 'Temporary chat is not active for this follow-up',
+    };
+  }
+
+  async function geminiFollowUpMessage(messageText, { incognito = false } = {}) {
+    if (incognito && !isTemporaryChatActive()) return privateFollowupFailure();
     return await addTextAndSend(messageText);
   }
 
@@ -1255,16 +1416,20 @@
   // ---------------------------------------------------------------------------
   ns.injectors.GEMINI = {
     submit: async ({ prompt, options }) => {
+      const authenticationError = geminiAuthenticationError();
+      if (authenticationError) throw new Error(authenticationError);
       await ensureEditorReady(15000).catch(() => {});
       const research = options && options.research ? 'Yes' : 'No';
       const incognito = options && options.incognito ? 'Yes' : 'No';
-      return automateGeminiChat(String(prompt || ''), research, incognito, {
-        geminiPreconfiguredResearch: !!(options && options.geminiPreconfiguredResearch),
-      });
+      return automateGeminiChat(String(prompt || ''), research, incognito);
     },
-    followup: async ({ prompt }) => {
+    followup: async ({ prompt, options }) => {
+      const authenticationError = geminiAuthenticationError();
+      if (authenticationError) throw new Error(authenticationError);
+      const incognito = !!(options && options.incognito);
+      if (incognito && !isTemporaryChatActive()) return privateFollowupFailure();
       await ensureEditorReady(15000).catch(() => {});
-      return geminiFollowUpMessage(String(prompt || ''));
+      return geminiFollowUpMessage(String(prompt || ''), { incognito });
     }
   };
 
