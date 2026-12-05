@@ -20,6 +20,16 @@ import { createGrokFixture } from './fixtures/grokPage.js';
 
 type Provider = 'CHATGPT' | 'CLAUDE' | 'GEMINI' | 'GROK';
 
+interface SessionStorage {
+  draft?: { text: string };
+  lastDispatchStatus?: {
+    pending: boolean;
+    operation: string;
+    message: string;
+    uncertain: Provider[];
+  };
+}
+
 interface ProviderDocument {
   provider: Provider;
   body: string;
@@ -133,7 +143,7 @@ async function waitForFinalDispatchStatus(
     .poll(
       async () => {
         const data = await harness.worker.evaluate(async () =>
-          chrome.storage.session.get(['lastDispatchStatus']),
+          chrome.storage.session.get<SessionStorage>(['lastDispatchStatus']),
         );
         return (
           data.lastDispatchStatus?.pending === false &&
@@ -158,7 +168,7 @@ test.describe('MV3 popup-to-provider dispatch', () => {
       await expect
         .poll(() =>
           harness.worker.evaluate(
-            async () => (await chrome.storage.session.get('draft')).draft?.text,
+            async () => (await chrome.storage.session.get<SessionStorage>('draft')).draft?.text,
           ),
         )
         .toBe('Offline normal dispatch');
@@ -304,7 +314,7 @@ test('restores a multiline draft in full after closing the popup', async () => {
     await expect
       .poll(() =>
         harness.worker.evaluate(
-          async () => (await chrome.storage.session.get('draft')).draft?.text,
+          async () => (await chrome.storage.session.get<SessionStorage>('draft')).draft?.text,
         ),
       )
       .toBe(draft);
@@ -347,9 +357,9 @@ test('continues one burst on four providers, skipping a switched thread and a cl
     await followup.locator('#sendButton').click();
     await waitForFinalDispatchStatus(harness, 'follow-up');
     const followupResult = await harness.worker.evaluate(
-      async () => (await chrome.storage.session.get('lastDispatchStatus')).lastDispatchStatus,
+      async () => (await chrome.storage.session.get<SessionStorage>('lastDispatchStatus')).lastDispatchStatus,
     );
-    expect(followupResult.message).toBe('Sent successfully!');
+    expect(followupResult?.message).toBe('Sent successfully!');
     expect(await counts()).toEqual([2, 2, 2, 2]);
     for (const page of pages) {
       const sent = await page.evaluate(
@@ -416,9 +426,9 @@ test('reports an unconfirmed delivery when navigation interrupts the provider re
     await expect(tab).toHaveURL('https://claude.ai/chat/after-navigation');
     expect(await tab.evaluate(() => window.__sendClicks)).toBe(0);
     const status = await harness.worker.evaluate(
-      async () => (await chrome.storage.session.get('lastDispatchStatus')).lastDispatchStatus,
+      async () => (await chrome.storage.session.get<SessionStorage>('lastDispatchStatus')).lastDispatchStatus,
     );
-    expect(status.uncertain).toEqual(['CLAUDE']);
+    expect(status?.uncertain).toEqual(['CLAUDE']);
   } finally {
     await harness.close();
   }
