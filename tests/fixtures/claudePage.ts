@@ -9,6 +9,7 @@ export interface ClaudeFixtureOptions {
   incognitoButton?: boolean;
   incognitoRemountsEditor?: boolean;
   contentEditableMode?: ContentEditableMode;
+  acceptOnlyNativeInput?: boolean;
 }
 
 const defaultOptions: Required<Omit<ClaudeFixtureOptions, 'variant'>> & { variant: ClaudeFixtureVariant } = {
@@ -18,6 +19,7 @@ const defaultOptions: Required<Omit<ClaudeFixtureOptions, 'variant'>> & { varian
   incognitoButton: false,
   incognitoRemountsEditor: false,
   contentEditableMode: 'true',
+  acceptOnlyNativeInput: false,
 };
 
 function renderLegacyResearchMenu(state: ResearchState): string {
@@ -61,7 +63,13 @@ function renderLegacyIncognitoButton(includeButton: boolean): string {
 }
 
 function renderLegacyFixture(options: Required<ClaudeFixtureOptions>): string {
-  const { includeHiddenEditor, researchState, incognitoButton, incognitoRemountsEditor } = options;
+  const {
+    includeHiddenEditor,
+    researchState,
+    incognitoButton,
+    incognitoRemountsEditor,
+    acceptOnlyNativeInput,
+  } = options;
   const editableMode = options.contentEditableMode === 'plaintext-only' ? 'plaintext-only' : 'true';
   const hiddenEditor = includeHiddenEditor
     ? `<div class="ProseMirror" style="display:none" contenteditable="${editableMode}"></div>`
@@ -113,7 +121,10 @@ function renderLegacyFixture(options: Required<ClaudeFixtureOptions>): string {
           sendButton.removeAttribute('disabled');
           sendButton.setAttribute('aria-disabled', 'false');
         };
-        editor.addEventListener('input', () => {
+        editor.addEventListener('input', (event) => {
+          if (${acceptOnlyNativeInput} && event instanceof InputEvent && event.inputType !== 'insertText') {
+            return;
+          }
           window.__activeEditorId = editor.getAttribute('data-editor-id') || 'unknown';
           window.__lastComposerHtml = editor.innerHTML;
           setTimeout(enableSend, 50);
