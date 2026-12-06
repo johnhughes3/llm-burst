@@ -521,7 +521,7 @@ test.describe('Gemini injector', () => {
     expect(state.sendClicks).toBe(1);
   });
 
-  test('uses a directly visible Turn on temporary chat control', async ({ page }) => {
+  test('waits for the icon-only temporary toggle when it hydrates without a main menu', async ({ page }) => {
     await loadGeminiInjector(page, { variant: 'legacy' });
     await page.evaluate(() => {
       document.getElementById('main-menu-button')?.remove();
@@ -529,12 +529,12 @@ test.describe('Gemini injector', () => {
       const button = document.createElement('button');
       button.type = 'button';
       button.setAttribute('aria-label', 'Turn on temporary chat');
-      button.textContent = 'Turn on temporary chat';
+      button.style.cssText = 'width: 40px; height: 40px';
       button.addEventListener('click', () => {
-        document.body.dataset.temporaryChat = 'active';
         button.setAttribute('aria-label', 'Turn off temporary chat');
+        window.__temporaryChatClicks++;
       });
-      document.body.prepend(button);
+      setTimeout(() => document.body.prepend(button), 350);
     });
 
     const result = await page.evaluate(async () => {
@@ -547,6 +547,7 @@ test.describe('Gemini injector', () => {
     expect(result.ok).toBe(true);
     expect(result.warnings).toEqual([]);
     expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
+    expect(await page.evaluate(() => window.__temporaryChatClicks)).toBe(1);
   });
 
   test('does not toggle an already-active Temporary chat off', async ({ page }) => {
@@ -652,8 +653,11 @@ test.describe('Gemini injector', () => {
       temporaryButton?.setAttribute('aria-label', 'Turn on temporary chat');
       temporaryButton?.setAttribute('aria-pressed', 'false');
       const quotedText = document.createElement('p');
+      quotedText.setAttribute('data-testid', 'conversation-text');
       quotedText.textContent = 'Conversation quote: “Turn off temporary chat”';
       document.body.append(quotedText);
+      document.body.insertAdjacentHTML('beforeend',
+        '<div hidden class="chat-history temporary-chat"><div class="temporary-chat-header"><span class="info-text">Temporary Chat</span></div></div>');
     });
 
     const result = await page.evaluate(async () => {

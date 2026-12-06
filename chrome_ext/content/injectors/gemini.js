@@ -243,11 +243,12 @@
     }
   }
 
-  async function prepareComposer(text) {
+  async function prepareComposer(text, incognito = false) {
     let editor = await ensureEditorReady();
     if (!editor) throw new Error('Gemini editor element not found');
     for (let attempt = 0; attempt < 2; attempt++) {
       simulateFocusSequence(editor);
+      requireTemporaryChat(incognito);
       if (editor instanceof HTMLTextAreaElement) {
         setTextareaText(editor, text);
       } else if (!tryNativeInsertion(editor, text) || !editorTextMatches(editor, text)) {
@@ -610,10 +611,11 @@
     }
   }
 
-  async function addTextAndSend(messageText) {
+  async function addTextAndSend(messageText, incognito = false) {
     const warnings = [];
-    const editor = await prepareComposer(messageText);
+    const editor = await prepareComposer(messageText, incognito);
     const sendButton = await waitForSendButtonEnabled(editor);
+    requireTemporaryChat(incognito);
     if (!editorTextMatches(editor, messageText)) {
       throw new Error('The Gemini composer changed before the prompt could be sent');
     }
@@ -779,12 +781,13 @@
   async function addTextOnly(
     messageText,
     {
+      incognito = false,
       reason = 'Deep Research activation failed',
       error = 'Gemini Deep Research could not be activated; prompt was pasted but not submitted',
     } = {},
   ) {
     const warnings = [];
-    await prepareComposer(messageText);
+    await prepareComposer(messageText, incognito);
     warnings.push(error);
     return { ok: false, error, warnings, pastedOnly: true, reason };
   }
@@ -814,153 +817,70 @@
     return null;
   }
 
-  function isTemporaryChatActive() {
-    const body = document.body;
-    if (body?.dataset?.incognito === 'active' || body?.dataset?.temporaryChat === 'active') {
-      return true;
-    }
+  const TEMPORARY_CHAT_CONTROLS = 'button, [role="button"], [role="menuitem"], .temp-chat-button';
 
-    const activeSelectors = [
+  function temporaryControlLabel(element) {
+    return normalizeWhitespace(element.getAttribute('aria-label') || element.title || element.textContent);
+  }
+
+  function isTemporaryChatActive() {
+    const mode = document.body?.dataset;
+    if (mode?.incognito === 'active' || mode?.temporaryChat === 'active') return true;
+
+    const markers = document.querySelectorAll([
       '.temp-chat-active',
       '[aria-pressed="true"][aria-label*="temporary" i]',
       '[aria-checked="true"][aria-label*="temporary" i]',
       '[data-state="active"][aria-label*="temporary" i]',
       '[data-testid*="temporary" i][data-state="active"]',
-    ];
-    if (activeSelectors.some((selector) => document.querySelector(selector))) return true;
+    ].join(','));
+    if (Array.from(markers).some(visible)) return true;
 
-    const indicators = Array.from(document.querySelectorAll(
-      'button, [role="button"], [role="menuitem"], [aria-label], [data-testid]',
-    ));
-    return indicators.some((element) => {
-      if (!(element instanceof HTMLElement) || !visible(element)) return false;
-      const label = getElementLabel(element);
-      return /\b(?:temporary\s+chat\s+(?:is\s+)?on|turn\s+off\s+temporary\s+chat|disable\s+temporary\s+chat|exit\s+temporary\s+chat)\b/i.test(label);
-    });
+    // Once the first turn arrives Gemini replaces the toggle with a header.
+    const headers = document.querySelectorAll('.chat-history.temporary-chat .temporary-chat-header .info-text');
+    if (Array.from(headers).some(header => visible(header) &&
+      /^temporary chat$/i.test(normalizeWhitespace(header.textContent)))) return true;
+
+    return Array.from(document.querySelectorAll(TEMPORARY_CHAT_CONTROLS)).some(element =>
+      visible(element) && /^(?:(?:turn off|disable|exit) temporary chat|temporary chat (?:is )?on)$/i
+        .test(temporaryControlLabel(element)));
+  }
+
+  function requireTemporaryChat(incognito) {
+    if (incognito && !isTemporaryChatActive()) throw new Error('Gemini Temporary chat is no longer active');
   }
 
   function findTemporaryChatButton() {
-    const selectors = [
-      'button.temp-chat-button',
-      '[class*="temp-chat-button"]',
-      'button[aria-label*="temporary" i]',
-      '[role="button"][aria-label*="temporary" i]',
-      '[data-testid*="temporary" i]',
-    ];
-    for (const selector of selectors) {
-      const element = Array.from(document.querySelectorAll(selector)).find((candidate) => {
-        if (!(candidate instanceof HTMLElement) || !visible(candidate) || isDisabled(candidate)) return false;
-        const label = getElementLabel(candidate);
-        return /\btemporary\b/i.test(label) && !/\b(?:exit|disable|turn\s+off)\b/i.test(label);
-      });
-      if (element instanceof HTMLElement) return element;
-    }
-
-    return Array.from(document.querySelectorAll('button, [role="button"]')).find((element) => {
-      if (!(element instanceof HTMLElement) || !visible(element) || isDisabled(element)) return false;
-      const label = getElementLabel(element);
-      return /\btemporary\b/i.test(label) && !/\b(?:exit|disable|turn\s+off)\b/i.test(label);
-    }) || null;
+    return Array.from(document.querySelectorAll(TEMPORARY_CHAT_CONTROLS)).find(element =>
+      visible(element) && !isDisabled(element) &&
+      /^(?:(?:turn on|start|enable|open|new) )?temporary chat$/i.test(temporaryControlLabel(element)));
   }
 
   async function enableTemporaryChat() {
-    try {
-      console.log('Attempting to enable Temporary/Incognito chat mode on Gemini...');
-
-      if (isTemporaryChatActive()) {
-        console.log('Temporary/Incognito chat is already active');
-        return true;
-      }
-
-      // New Gemini layouts expose the privacy control directly beside the
-      // composer. Prefer it over the older main-menu sequence.
-      const directTempChatButton = findTemporaryChatButton();
-      if (directTempChatButton) {
-        console.log('Clicking visible Temporary chat control...', directTempChatButton);
-        simulateButtonClick(directTempChatButton);
-        const activated = await waitUntil(() => isTemporaryChatActive(), 4000, 120).catch(() => false);
-        if (activated) {
-          console.log('✅ Temporary/Incognito chat successfully activated on Gemini');
-          return true;
+    // The composer, toolbar, and sidebar hydrate independently. Keep checking
+    // for the direct control even on layouts that never render a main menu.
+    let menuOpened = false;
+    const ready = await waitUntil(() => {
+      if (isTemporaryChatActive()) return true;
+      if (!pickEditorCandidate()) return false;
+      const button = findTemporaryChatButton();
+      if (button) return button;
+      if (!menuOpened) {
+        const menu = Array.from(document.querySelectorAll(
+          'button.main-menu-button, button[aria-label="Main menu" i], [role="button"][aria-label="Main menu" i]',
+        )).find(element => visible(element) && !isDisabled(element));
+        if (menu) {
+          menuOpened = true;
+          if (menu.getAttribute('aria-expanded') !== 'true') simulateButtonClick(menu);
         }
-        console.log('⚠️ Visible Temporary chat control did not confirm activation');
-        return false;
       }
-
-      // Step 1: First click the main menu button
-      console.log('Looking for main menu button...');
-      let mainMenuButton = null;
-      const maxMenuAttempts = 10;
-
-      for (let i = 0; i < maxMenuAttempts; i++) {
-        mainMenuButton = Array.from(document.querySelectorAll([
-          'button.main-menu-button',
-          '[class*="main-menu-button"]',
-          'button[aria-label*="main menu" i]',
-          '[role="button"][aria-label*="main menu" i]',
-        ].join(','))).find((element) => element instanceof HTMLElement && visible(element)) || null;
-
-        if (mainMenuButton) {
-          console.log(`Found main menu button after ${i * 200}ms`);
-          break;
-        }
-
-        console.log(`Waiting for main menu button... attempt ${i + 1}/${maxMenuAttempts}`);
-        await wait(200);
-      }
-
-      if (!mainMenuButton) {
-        console.log('Could not find main menu button');
-        return false;
-      }
-
-      console.log('Clicking main menu button...', mainMenuButton);
-      simulateButtonClick(mainMenuButton);
-
-      // Wait for menu to open
-      await wait(500);
-
-      // Step 2: Now wait for and click the Temporary chat button
-      console.log('Looking for Temporary chat button in menu...');
-      let tempChatButton = null;
-      const maxTempAttempts = 10;
-
-      for (let i = 0; i < maxTempAttempts; i++) {
-        tempChatButton = findTemporaryChatButton();
-
-        if (tempChatButton) {
-          console.log(`Found Temporary chat button after ${i * 200}ms`);
-          break;
-        }
-
-        console.log(`Waiting for Temporary chat button... attempt ${i + 1}/${maxTempAttempts}`);
-        await wait(200);
-      }
-
-      if (!tempChatButton) {
-        console.log('Could not find Temporary chat button in menu');
-        
-        // Try to close the menu by clicking elsewhere
-        try { document.body.click(); } catch {}
-        
-        return false;
-      }
-
-      console.log('Found Temporary chat button, clicking it', tempChatButton);
-      simulateButtonClick(tempChatButton);
-
-      const activated = await waitUntil(() => isTemporaryChatActive(), 4000, 120).catch(() => false);
-      if (activated) {
-        console.log('✅ Temporary/Incognito chat successfully activated on Gemini');
-        return true;
-      }
-
-      console.log('⚠️ Temporary chat activation could not be confirmed');
       return false;
-    } catch (error) {
-      console.error(`Error enabling Temporary chat: ${error}`);
-      return false;
-    }
+    }, 10_000, 150).catch(() => false);
+    if (ready === true) return true;
+    if (!ready) return false;
+    if (isTemporaryChatActive()) return true;
+    simulateButtonClick(ready);
+    return await waitUntil(isTemporaryChatActive, 8000, 150).catch(() => false);
   }
 
   const RESEARCH_CONFIRM_TIMEOUT_MS = 60_000;
@@ -1019,7 +939,7 @@
     return false;
   }
 
-  async function automateGeminiChat(messageText, enableResearch, enableIncognito) {
+  async function automateGeminiChat(messageText, enableResearch, incognito) {
     try {
       const warnings = [];
       const addWarnings = (result) => {
@@ -1033,7 +953,7 @@
       if (authenticationError) throw new Error(authenticationError);
 
       // Step 1: Check if we need to enable Temporary Chat (incognito) first
-      if (enableIncognito === 'Yes') {
+      if (incognito) {
         console.log('Incognito mode requested, will enable Temporary chat first');
         const tempChatSuccess = await enableTemporaryChat();
         if (tempChatSuccess) {
@@ -1060,7 +980,7 @@
         if (researchSuccess) {
           const beforeProgress = new Set(researchProgress());
           const beforeConfirm = new Set(researchConfirmButtons());
-          const result = await addTextAndSend(messageText);
+          const result = await addTextAndSend(messageText, incognito);
           if (!result.ok) {
             result.warnings = [
               ...(result.warnings || []),
@@ -1085,10 +1005,10 @@
 
         // Failed to enable Deep Research - paste text but DON'T submit
         console.log('⚠️ Could not enable Deep Research mode. Pasting prompt without submitting.');
-        return addWarnings(await addTextOnly(messageText));
+        return addWarnings(await addTextOnly(messageText, { incognito }));
       } else {
         console.log('Regular mode requested; submitting with the current Gemini model');
-        return addWarnings(await addTextAndSend(messageText));
+        return addWarnings(await addTextAndSend(messageText, incognito));
       }
     } catch (error) {
       if (
@@ -1115,8 +1035,12 @@
   }
 
   async function geminiFollowUpMessage(messageText, { incognito = false } = {}) {
-    if (incognito && !isTemporaryChatActive()) return privateFollowupFailure();
-    return await addTextAndSend(messageText);
+    // The entry toggle disappears as the conversation header mounts. A
+    // follow-up may wait for that header, but must never start a new chat.
+    if (incognito && !(await waitUntil(isTemporaryChatActive, 3000, 120).catch(() => false))) {
+      return privateFollowupFailure();
+    }
+    return await addTextAndSend(messageText, incognito);
   }
 
   // ---------------------------------------------------------------------------
@@ -1127,14 +1051,13 @@
       const authenticationError = geminiAuthenticationError();
       if (authenticationError) throw new Error(authenticationError);
       const research = options && options.research ? 'Yes' : 'No';
-      const incognito = options && options.incognito ? 'Yes' : 'No';
+      const incognito = !!options?.incognito;
       return automateGeminiChat(String(prompt || ''), research, incognito);
     },
     followup: async ({ prompt, options }) => {
       const authenticationError = geminiAuthenticationError();
       if (authenticationError) throw new Error(authenticationError);
       const incognito = !!(options && options.incognito);
-      if (incognito && !isTemporaryChatActive()) return privateFollowupFailure();
       await ensureEditorReady(15000).catch(() => {});
       return geminiFollowUpMessage(String(prompt || ''), { incognito });
     }

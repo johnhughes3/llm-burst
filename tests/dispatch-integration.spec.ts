@@ -556,3 +556,71 @@ test('direct Gemini Research dispatch waits for a slow plan and sends once', asy
     await harness.close();
   }
 });
+
+test('opens Claude directly in incognito and sends without clicking Exit incognito', async () => {
+  const body = createClaudeFixture() + `<script>
+    if (location.search === '?incognito=true') {
+      const exit = document.createElement('button');
+      exit.setAttribute('aria-label', 'Exit incognito');
+      exit.textContent = 'Exit incognito';
+      exit.onclick = () => { window.__incognitoClicks++; exit.remove(); };
+      document.body.append(exit);
+    }
+  </script>`;
+  const harness = await launchExtension([{ provider: 'CLAUDE', body }]);
+  try {
+    const popup = await openPopup(harness);
+    await selectProviders(popup, ['CLAUDE']);
+    await setPromptAndTitle(popup, 'Private Claude example');
+    await popup.locator('label.toggle').filter({ hasText: /^Incognito$/ }).click();
+    await popup.locator('#sendButton').click();
+    const page = await waitForProviderPage(harness, 'CLAUDE');
+    await expect(page).toHaveURL('https://claude.ai/new?incognito=true');
+    await waitForFinalDispatchStatus(harness);
+    expect(await page.evaluate(() => [window.__sendClicks, window.__incognitoClicks])).toEqual([1, 0]);
+    expect(await page.evaluate(() => window.__lastComposerHtml)).toContain('Private Claude example');
+  } finally {
+    await harness.close();
+  }
+});
+
+test('sends a Gemini temporary burst and continues it after the header replaces the toggle', async () => {
+  const body = createGeminiFixture() + `<script>
+    const toggle = document.createElement('button');
+    toggle.setAttribute('aria-label', 'Turn on temporary chat');
+    toggle.style.cssText = 'width: 40px; height: 40px';
+    toggle.onclick = () => {
+      window.__temporaryChatClicks++;
+      toggle.setAttribute('aria-label', 'Turn off temporary chat');
+    };
+    setTimeout(() => document.body.prepend(toggle), 350);
+    document.getElementById('send-button').addEventListener('click', () => {
+      if (toggle.getAttribute('aria-label') !== 'Turn off temporary chat') return;
+      toggle.remove();
+      document.body.insertAdjacentHTML('afterbegin',
+        '<infinite-scroller class="chat-history temporary-chat"><div class="temporary-chat-header"><span class="info-text">Temporary Chat</span></div></infinite-scroller>');
+    }, { once: true });
+  </script>`;
+  const harness = await launchExtension([{ provider: 'GEMINI', body }]);
+  try {
+    const popup = await openPopup(harness);
+    await selectProviders(popup, ['GEMINI']);
+    await setPromptAndTitle(popup, 'Private Gemini example');
+    await popup.locator('label.toggle').filter({ hasText: /^Incognito$/ }).click();
+    await popup.locator('#sendButton').click();
+    const page = await waitForProviderPage(harness, 'GEMINI');
+    await waitForFinalDispatchStatus(harness);
+    await expect(page.locator('.temporary-chat-header')).toBeVisible();
+    expect(await page.evaluate(() => window.__lastComposerText)).toBe('Private Gemini example');
+    const followup = await openPopup(harness);
+    await followup.locator('#sessionTrigger').click();
+    await followup.getByRole('option').filter({ hasText: 'Offline dispatch test' }).click();
+    await followup.locator('#prompt').fill('Private Gemini follow-up');
+    await followup.locator('#sendButton').click();
+    await waitForFinalDispatchStatus(harness, 'follow-up');
+    expect(await page.evaluate(() => [window.__sendClicks, window.__temporaryChatClicks])).toEqual([2, 1]);
+    expect(await page.evaluate(() => window.__lastComposerText)).toBe('Private Gemini follow-up');
+  } finally {
+    await harness.close();
+  }
+});
