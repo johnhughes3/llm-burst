@@ -25,6 +25,10 @@ pnpm exec playwright install chromium
 
 Load `chrome_ext` as an unpacked extension from `chrome://extensions`, or run `pnpm build` and load the validated copy from `dist/chrome_ext`.
 
+### Automatic tab-group titles
+
+Open the extension's **Options → Gemini API**, enter a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey), and click **Save**. Gemini website sign-in and the naming API have separate credentials. If your API project lacks access to the default `gemini-2.5-flash-lite`, enter `gemini-3.5-flash-lite` in **Model**. To check, type a short example prompt, open **Advanced options**, and click **Auto-generate title** beside **Chat title**. A generated title names the Chrome tab group and saved Burst session. If naming fails, sending still works and Burst uses a timestamp.
+
 ## Development
 
 ```bash
