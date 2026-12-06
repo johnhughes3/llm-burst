@@ -841,7 +841,7 @@
     setLoading(false);
     
     if (result.ok) {
-      setStatus('Sent successfully!', 'success');
+      setStatus(result.notice || 'Sent successfully!', 'success');
       if (els.prompt.value.trim() === prompt) {
         els.prompt.value = '';
         await clearDraft();
@@ -856,7 +856,9 @@
         selectSession(result.sessionId);
       }
       
-      setTimeout(() => { if (!els.prompt.value && !state.sending) window.close(); }, 1500);
+      if (!result.notice) {
+        setTimeout(() => { if (!els.prompt.value && !state.sending) window.close(); }, 1500);
+      }
     } else if (result.partial) {
       // A burst can reach some providers while another provider is still
       // blocked, logged out, or missing its composer.  Keep the prompt visible

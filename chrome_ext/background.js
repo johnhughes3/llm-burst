@@ -25,6 +25,7 @@ const UNCONFIRMED_DELIVERY_MESSAGE = 'Delivery could not be confirmed; check the
 // confirmation. Keep the one delivery attempt alive long enough for those
 // steps, but do not replay a message after an uncertain timeout.
 const DEFAULT_INJECTION_TIMEOUT_MS = 45_000;
+const GEMINI_RESEARCH_INJECTION_TIMEOUT_MS = 120_000;
 const EXTENSION_VERSION = (() => {
   try {
     return chrome?.runtime?.getManifest?.().version || 'unknown';
@@ -992,6 +993,9 @@ function dispatchResultSummary(results, providers) {
   const successCount = injected.length;
   const totalCount = orderedProviders.length;
   const partial = successCount > 0 && failureCount > 0;
+  const notice = results.GEMINI?.ok && results.GEMINI.researchState === 'awaiting-confirmation'
+    ? 'Gemini received the research prompt. Check the plan in Gemini and click Start research if prompted.'
+    : null;
 
   let error = null;
   if (failureCount > 0) {
@@ -1016,7 +1020,8 @@ function dispatchResultSummary(results, providers) {
     failureCount,
     uncertainCount: uncertain.length,
     totalCount,
-    error,
+    error: error && notice ? `${error} ${notice}` : error,
+    notice,
   };
 }
 
@@ -1091,7 +1096,7 @@ async function persistDispatchStatus(operation, result, { dispatchId = null, pro
       }
     }
 
-    const message = result.ok ? 'Sent successfully!' : result.error || 'Failed to send';
+    const message = result.ok ? result.notice || 'Sent successfully!' : result.error || 'Failed to send';
     const status = {
       dispatchId: dispatchId || current?.dispatchId || generateDispatchId(),
       operation,
@@ -1183,11 +1188,15 @@ async function handleNewSession(sessionId, title, providers, prompt, options, so
   await Promise.all(
     normalizedProviders.filter((provider) => openResults[provider]).map(async (provider) => {
       const tabId = openResults[provider].tabId;
+      // Gemini can spend a minute composing a plan before offering Start research.
+      const timeout = provider === 'GEMINI' && options?.research
+        ? GEMINI_RESEARCH_INJECTION_TIMEOUT_MS
+        : DEFAULT_INJECTION_TIMEOUT_MS;
       const res = await injectIntoTab(tabId, provider, {
         mode: 'submit',
         prompt,
         options: { research: !!options?.research, incognito: !!options?.incognito }
-      });
+      }, timeout);
       injections[provider] = res;
     })
   );

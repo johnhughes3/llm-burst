@@ -22,8 +22,11 @@ declare global {
     __deepResearchEnabled: boolean;
     __selectedModel: string;
     __thinkingLevel: string;
+    __modelPickerClicks: number;
     __modelClicks: string[];
     __thinkingClicks: string[];
+    __researchOpenerClicks: number;
+    __moreToolsClicks: number;
     __researchStarted: number;
     __temporaryChatEnabled: boolean;
     __temporaryChatClicks: number;
@@ -41,7 +44,7 @@ async function loadGeminiInjector(page: Page, options: GeminiFixtureOptions = {}
 }
 
 test.describe('Gemini injector', () => {
-  test('submits prompt with legacy editor', async ({ page }) => {
+  test('submits prompt with legacy editor using the current model', async ({ page }) => {
     await loadGeminiInjector(page, { variant: 'legacy' });
 
     const result = await page.evaluate(async () => {
@@ -61,14 +64,16 @@ test.describe('Gemini injector', () => {
       canvasEnabled: window.__canvasEnabled,
       selectedModel: window.__selectedModel,
       thinkingLevel: window.__thinkingLevel,
+      modelPickerClicks: window.__modelPickerClicks,
       modelClicks: window.__modelClicks,
       thinkingClicks: window.__thinkingClicks,
     }));
     expect(modelState.canvasEnabled).toBe(false);
-    expect(modelState.selectedModel).toContain('Pro');
-    expect(modelState.thinkingLevel).toBe('Deep Think');
-    expect(modelState.modelClicks).toEqual(['3.1 Pro']);
-    expect(modelState.thinkingClicks).toEqual(['Deep Think']);
+    expect(modelState.selectedModel).toBe('3.5 Flash');
+    expect(modelState.thinkingLevel).toBe('Standard');
+    expect(modelState.modelPickerClicks).toBe(0);
+    expect(modelState.modelClicks).toEqual([]);
+    expect(modelState.thinkingClicks).toEqual([]);
   });
 
   test('submits prompt with plaintext-only editor', async ({ page }) => {
@@ -80,6 +85,7 @@ test.describe('Gemini injector', () => {
 
     expect(result.ok).toBe(true);
     expect(result.warnings).toEqual([]);
+    expect(await page.evaluate(() => window.__modelPickerClicks)).toBe(0);
 
     const sendClicks = await page.evaluate(() => window.__sendClicks);
     expect(sendClicks).toBe(1);
@@ -87,44 +93,108 @@ test.describe('Gemini injector', () => {
     const lastText = await page.evaluate(() => window.__lastComposerText);
     expect(lastText.toLowerCase()).toContain('plaintext gemini');
 
-    const state = await page.evaluate(() => ({
-      selectedModel: window.__selectedModel,
-      thinkingLevel: window.__thinkingLevel,
-    }));
-    expect(state.selectedModel).toContain('Pro');
-    expect(state.thinkingLevel).toBe('Deep Think');
   });
 
-  test('sends through the current editor when the account exposes an unsupported model picker', async ({ page }) => {
-    await loadGeminiInjector(page, { variant: 'legacy' });
+  test('sends from the current Gemini Neon picker and ql-editor composer', async ({ page }) => {
+    await loadGeminiInjector(page, {
+      variant: 'legacy',
+      currentModelLabel: 'Gemini Neon',
+      editorAriaLabel: 'Enter a prompt for Gemini',
+    });
     await page.evaluate(() => {
-      const modelButton = document.getElementById('model-button');
-      modelButton?.setAttribute('aria-label', 'Open mode picker, currently Neon');
-      if (modelButton) modelButton.textContent = 'Neon';
       document.querySelectorAll('.model-option, #thinking-level-button, #thinking-menu').forEach((element) => {
         element.remove();
       });
-      const editor = document.getElementById('gemini-editor');
-      editor?.setAttribute('aria-label', 'Enter a prompt for Gemini');
-      editor?.classList.add('textarea', 'ql-blank');
     });
 
     const result = await page.evaluate(async () => {
       return window.llmBurst.injectors.GEMINI.submit({
-        prompt: 'Send with the current Neon model',
+        prompt: 'A current Neon multiline question\nwith a second line',
         options: {},
       });
     });
 
     expect(result.ok).toBe(true);
-    expect(result.warnings?.some((warning: string) => warning.includes('selection'))).toBe(true);
+    expect(result.warnings).toEqual([]);
+    expect(await page.evaluate(() => window.__modelPickerClicks)).toBe(0);
+    expect(await page.evaluate(() => window.__modelClicks)).toEqual([]);
+    expect(await page.evaluate(() => window.__thinkingClicks)).toEqual([]);
     expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
-    expect(await page.evaluate(() => window.__lastComposerText)).toContain(
-      'Send with the current Neon model',
-    );
+    expect(await page.evaluate(() => window.__lastComposerText)).toContain('second line');
   });
 
-  test('research mode activates Deep Research without selecting Deep Think', async ({ page }) => {
+  test('waits for a hydrated rich-textarea replacement before sending multiline text', async ({ page }) => {
+    await loadGeminiInjector(page, {
+      variant: 'legacy',
+      currentModelLabel: 'Gemini Neon',
+      editorAriaLabel: 'Enter a prompt for Gemini',
+      editorHydrationDelayMs: 200,
+    });
+
+    const prompt = [
+      'A long multiline Gemini question starts here.',
+      'It survives the rich-textarea hydration replacement.',
+      'The final line must reach the single send action.',
+    ].join('\n');
+    const result = await page.evaluate(async (value) => {
+      return window.llmBurst.injectors.GEMINI.submit({ prompt: value, options: {} });
+    }, prompt);
+
+    expect(result.ok).toBe(true);
+    expect(await page.evaluate(() => window.__modelClicks)).toEqual([]);
+    expect(await page.evaluate(() => window.__thinkingClicks)).toEqual([]);
+    expect(await page.evaluate(() => window.__modelPickerClicks)).toBe(0);
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
+    expect(await page.evaluate(() => window.__lastComposerText)).toBe(prompt);
+  });
+
+  test('restores the prompt to a replacement Quill editor before sending', async ({ page }) => {
+    await loadGeminiInjector(page, { variant: 'legacy' });
+    await page.evaluate(() => {
+      const editor = document.getElementById('gemini-editor')!;
+      editor.addEventListener('input', () => {
+        const replacement = editor.cloneNode(false) as HTMLElement;
+        editor.replaceWith(replacement);
+      }, { once: true });
+    });
+    const prompt = 'Replacement test\nSecond line';
+    const result = await page.evaluate((prompt) =>
+      window.llmBurst.injectors.GEMINI.submit({ prompt, options: {} }), prompt);
+    expect(result.ok).toBe(true);
+    expect(await page.evaluate(() => window.__lastComposerText)).toBe(prompt);
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
+  });
+
+  test('never submits a draft the provider changed after insertion', async ({ page }) => {
+    await loadGeminiInjector(page, { variant: 'legacy' });
+    await page.evaluate(() => {
+      const editor = document.getElementById('gemini-editor')!;
+      editor.addEventListener('input', () => { editor.textContent = 'stale draft'; });
+    });
+    await expect(page.evaluate(() => window.llmBurst.injectors.GEMINI.submit({
+      prompt: 'Replacement for a stale draft', options: {},
+    }))).rejects.toThrow('did not retain the prompt');
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(0);
+  });
+
+  test('ignores disabled controls and Send feedback when sending a prompt', async ({ page }) => {
+    await loadGeminiInjector(page, { variant: 'legacy' });
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML('afterbegin',
+        '<button class="send-button" disabled>Send message</button><button id="feedback">Send feedback</button>');
+      document.getElementById('feedback')!.addEventListener('click', () => {
+        document.body.dataset.feedbackOpened = 'true';
+      });
+    });
+    const result = await page.evaluate(() => window.llmBurst.injectors.GEMINI.submit({
+      prompt: 'Use the composer send button', options: {},
+    }));
+    expect(result.ok).toBe(true);
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
+    expect(await page.locator('body').getAttribute('data-feedback-opened')).toBeNull();
+  });
+
+  test('research mode activates Deep Research using the current model', async ({ page }) => {
     await loadGeminiInjector(page, { variant: 'legacy', includeDeepResearchTool: true });
 
     const result = await page.evaluate(async () => {
@@ -136,6 +206,7 @@ test.describe('Gemini injector', () => {
 
     expect(result.ok).toBe(true);
     expect(result.warnings).toEqual([]);
+    expect(result.researchState).toBe('started');
 
     const state = await page.evaluate(() => ({
       deepResearchEnabled: window.__deepResearchEnabled,
@@ -143,14 +214,16 @@ test.describe('Gemini injector', () => {
       thinkingLevel: window.__thinkingLevel,
       modelClicks: window.__modelClicks,
       thinkingClicks: window.__thinkingClicks,
+      modelPickerClicks: window.__modelPickerClicks,
       sendClicks: window.__sendClicks,
     }));
 
     expect(state.deepResearchEnabled).toBe(true);
-    expect(state.selectedModel).toBe('3.1 Pro');
+    expect(state.selectedModel).toBe('3.5 Flash');
     expect(state.thinkingLevel).toBe('Standard');
-    expect(state.modelClicks).toEqual(['3.1 Pro']);
+    expect(state.modelClicks).toEqual([]);
     expect(state.thinkingClicks).toEqual([]);
+    expect(state.modelPickerClicks).toBe(0);
     expect(state.sendClicks).toBe(1);
 
     const researchStarted = await page.evaluate(() => window.__researchStarted);
@@ -196,7 +269,202 @@ test.describe('Gemini injector', () => {
 
     expect(result.ok).toBe(true);
     expect(result.warnings).toEqual([]);
+    expect(result.researchState).toBe('started');
     expect(await page.evaluate(() => window.__deepResearchEnabled)).toBe(true);
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
+    expect(await page.evaluate(() => window.__researchStarted)).toBe(1);
+  });
+
+  test('research mode follows an async Upload & tools portal and verifies the active chip', async ({ page }) => {
+    await loadGeminiInjector(page, { variant: 'legacy' });
+    await page.evaluate(() => {
+      document.getElementById('tools-button')?.remove();
+      window.__researchOpenerClicks = 0;
+      window.__moreToolsClicks = 0;
+
+      const opener = document.createElement('button');
+      opener.type = 'button';
+      opener.setAttribute('aria-label', 'Upload & tools');
+      opener.textContent = 'Upload & tools';
+      opener.addEventListener('click', () => {
+        window.__researchOpenerClicks += 1;
+        setTimeout(() => {
+          const moreTools = document.createElement('div');
+          moreTools.id = 'portal-more-tools';
+          moreTools.setAttribute('role', 'menuitem');
+          moreTools.setAttribute('aria-expanded', 'false');
+          moreTools.textContent = 'More tools';
+          moreTools.addEventListener('click', () => {
+            window.__moreToolsClicks += 1;
+            moreTools.setAttribute('aria-expanded', 'true');
+            setTimeout(() => {
+              const deepResearch = document.createElement('div');
+              deepResearch.id = 'portal-deep-research';
+              deepResearch.setAttribute('role', 'menuitemcheckbox');
+              deepResearch.setAttribute('aria-checked', 'false');
+              deepResearch.textContent = 'Deep research';
+              deepResearch.addEventListener('click', () => {
+                deepResearch.remove();
+                const chip = document.createElement('button');
+                chip.id = 'active-deep-research-chip';
+                chip.setAttribute('aria-label', 'Deselect Deep research');
+                chip.textContent = 'Deep research';
+                document.body.appendChild(chip);
+                window.__deepResearchEnabled = true;
+              });
+              document.body.appendChild(deepResearch);
+            }, 120);
+          });
+          document.body.appendChild(moreTools);
+        }, 120);
+      });
+      document.body.prepend(opener);
+    });
+
+    const result = await page.evaluate(async () => {
+      return window.llmBurst.injectors.GEMINI.submit({
+        prompt: 'Research through the async portal',
+        options: { research: true },
+      });
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.researchState).toBe('started');
+    expect(await page.evaluate(() => window.__researchOpenerClicks)).toBe(1);
+    expect(await page.evaluate(() => window.__moreToolsClicks)).toBe(1);
+    expect(await page.evaluate(() => document.getElementById('active-deep-research-chip')?.getAttribute('aria-label'))).toBe(
+      'Deselect Deep research',
+    );
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
+    expect(await page.evaluate(() => window.__researchStarted)).toBe(1);
+  });
+
+  test('does not click Start research when prompt submission was not confirmed', async ({ page }) => {
+    await loadGeminiInjector(page, {
+      variant: 'legacy',
+      includeDeepResearchTool: true,
+      submitOnSendClick: false,
+    });
+    await page.evaluate(() => {
+      const start = document.createElement('button');
+      start.id = 'start-research-button';
+      start.textContent = 'Start research';
+      start.addEventListener('click', () => {
+        window.__researchStarted += 1;
+      });
+      document.body.appendChild(start);
+    });
+
+    const result = await page.evaluate(async () => {
+      return window.llmBurst.injectors.GEMINI.submit({
+        prompt: 'Do not advance an unsubmitted research plan',
+        options: { research: true },
+      });
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.researchState).toBe('submission-unconfirmed');
+    expect(result.warnings).toContain(
+      'Gemini Deep Research plan was not advanced because prompt submission was not confirmed; check the Gemini tab before retrying',
+    );
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(0);
+    expect(await page.evaluate(() => window.__researchStarted)).toBe(0);
+  });
+
+  test('reports awaiting confirmation after a delivered research plan without replaying it', async ({ page }) => {
+    await loadGeminiInjector(page, {
+      variant: 'legacy',
+      includeDeepResearchTool: true,
+      researchPlanConfirmation: false,
+    });
+
+    await page.clock.install();
+    const submission = page.evaluate(async () => {
+      return window.llmBurst.injectors.GEMINI.submit({
+        prompt: 'Research plan with delayed confirmation',
+        options: { research: true },
+      });
+    });
+
+    await page.clock.runFor(61_000);
+    const result = await submission;
+    expect(result.ok).toBe(true);
+    expect(result.researchState).toBe('awaiting-confirmation');
+    expect(result.warnings).toContain(
+      'Gemini Deep Research plan was submitted, but start confirmation was not observed; check the Gemini tab before retrying',
+    );
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
+    expect(await page.evaluate(() => window.__researchStarted)).toBe(0);
+  });
+
+  test('keeps a research plan pending while only Generating research plan is visible', async ({ page }) => {
+    await loadGeminiInjector(page, {
+      variant: 'legacy',
+      includeDeepResearchTool: true,
+      researchPlanConfirmation: false,
+    });
+    await page.evaluate(() => {
+      document.addEventListener('input', (event) => {
+        if (!(event.target instanceof HTMLElement) || event.target.id !== 'gemini-editor') return;
+        setTimeout(() => {
+          const status = document.createElement('div');
+          status.setAttribute('role', 'status');
+          status.textContent = 'Generating research plan';
+          document.body.appendChild(status);
+          const stop = document.createElement('button');
+          stop.setAttribute('aria-label', 'Stop response');
+          stop.textContent = 'Stop response';
+          document.body.appendChild(stop);
+        }, 100);
+      }, { once: true });
+    });
+
+    await page.clock.install();
+    const submission = page.evaluate(async () => {
+      return window.llmBurst.injectors.GEMINI.submit({
+        prompt: 'Research with an active progress status',
+        options: { research: true },
+      });
+    });
+
+    await page.clock.runFor(61_000);
+    const result = await submission;
+    expect(result.ok).toBe(true);
+    expect(result.researchState).toBe('awaiting-confirmation');
+    expect(result.warnings).toContain(
+      'Gemini Deep Research plan was submitted, but start confirmation was not observed; check the Gemini tab before retrying',
+    );
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
+    expect(await page.evaluate(() => window.__researchStarted)).toBe(0);
+  });
+
+  test('requires post-confirmation research progress before reporting started', async ({ page }) => {
+    await loadGeminiInjector(page, {
+      variant: 'legacy',
+      includeDeepResearchTool: true,
+      researchPlanConfirmation: true,
+    });
+    await page.evaluate(() => {
+      document.addEventListener('input', (event) => {
+        if (!(event.target instanceof HTMLElement) || event.target.id !== 'gemini-editor') return;
+        setTimeout(() => {
+          const status = document.createElement('div');
+          status.setAttribute('role', 'status');
+          status.textContent = 'Generating research plan';
+          document.body.appendChild(status);
+        }, 100);
+      }, { once: true });
+    });
+
+    const result = await page.evaluate(async () => {
+      return window.llmBurst.injectors.GEMINI.submit({
+        prompt: 'Research with plan confirmation and active progress',
+        options: { research: true },
+      });
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.researchState).toBe('started');
     expect(await page.evaluate(() => window.__sendClicks)).toBe(1);
     expect(await page.evaluate(() => window.__researchStarted)).toBe(1);
   });
@@ -227,7 +495,7 @@ test.describe('Gemini injector', () => {
     }));
     expect(state.sendClicks).toBe(0);
     expect(state.composerText).toContain('Do not submit without research mode');
-    expect(state.selectedModel).toBe('3.1 Pro');
+    expect(state.selectedModel).toBe('3.5 Flash');
   });
 
   test('incognito mode is enabled before a standard submission', async ({ page }) => {

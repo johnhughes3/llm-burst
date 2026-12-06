@@ -340,7 +340,14 @@ test('continues one burst on four providers, skipping a switched thread and a cl
   const documents: ProviderDocument[] = [
     { provider: 'CHATGPT', body: createChatGPTFixture() },
     { provider: 'CLAUDE', body: createClaudeFixture({ variant: 'legacy' }) },
-    { provider: 'GEMINI', body: createGeminiFixture({ variant: 'modern' }) },
+    {
+      provider: 'GEMINI',
+      body: createGeminiFixture({
+        variant: 'legacy',
+        currentModelLabel: 'Gemini Neon',
+        editorAriaLabel: 'Enter a prompt for Gemini',
+      }),
+    },
     { provider: 'GROK', body: createGrokFixture() },
   ];
   const harness = await launchExtension(documents);
@@ -353,6 +360,11 @@ test('continues one burst on four providers, skipping a switched thread and a cl
     );
     const counts = () => Promise.all(pages.map((page) => page.evaluate(() => window.__sendClicks)));
     await expect.poll(counts, { timeout: 25_000 }).toEqual([1, 1, 1, 1]);
+    const [chatgpt, claude, gemini, grok] = pages;
+    expect(await gemini.evaluate(() => window.__lastComposerText.trim().split(/\n+/))).toEqual([
+      'First line',
+      'Second line',
+    ]);
     await waitForFinalDispatchStatus(harness);
     const selectSavedSession = async () => {
       const followup = await openPopup(harness);
@@ -376,7 +388,6 @@ test('continues one burst on four providers, skipping a switched thread and a cl
       expect(sent).toContain('First follow-up');
     }
 
-    const [chatgpt, claude, gemini, grok] = pages;
     await claude.evaluate(() => history.pushState({}, '', '/chat/original-thread'));
     await expect
       .poll(() =>
@@ -437,6 +448,31 @@ test('reports an unconfirmed delivery when navigation interrupts the provider re
       async () => (await chrome.storage.session.get<SessionStorage>('lastDispatchStatus')).lastDispatchStatus,
     );
     expect(status?.uncertain).toEqual(['CLAUDE']);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('keeps the Gemini plan instruction visible when research still needs confirmation', async () => {
+  const document = createGeminiFixture({ includeDeepResearchTool: true });
+  const harness = await launchExtension([
+    { provider: 'GEMINI', body: document + '<style>#start-research-button { display: none }</style>' },
+  ]);
+  try {
+    const popup = await openPopup(harness);
+    await selectProviders(popup, ['GEMINI']);
+    await setPromptAndTitle(popup, 'Prepare a research plan for this example');
+    await popup.locator('label.toggle').filter({ hasText: /^Research$/ }).click();
+    await expect(popup.locator('#research')).toBeChecked();
+    await popup.locator('#sendButton').click();
+    await expect(popup.locator('#status')).toContainText('click Start research if prompted', {
+      timeout: 80_000,
+    });
+    const gemini = await waitForProviderPage(harness, 'GEMINI');
+    expect(await gemini.evaluate(() => [window.__sendClicks, window.__researchStarted])).toEqual([1, 0]);
+    await popup.close();
+    const reopened = await openPopup(harness);
+    await expect(reopened.locator('#status')).toContainText('click Start research if prompted');
   } finally {
     await harness.close();
   }

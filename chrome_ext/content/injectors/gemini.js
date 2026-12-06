@@ -220,142 +220,65 @@
   }
 
   function editorTextMatches(element, expected) {
-    if (!(element instanceof HTMLElement)) return false;
-    const target = normalizeWhitespace(expected);
-    if (element instanceof HTMLTextAreaElement) {
-      const actual = normalizeWhitespace(element.value);
-      if (!target) return actual === '';
-      return actual.includes(target);
-    }
-    const textContent = element.innerText || element.textContent || '';
-    const actual = normalizeWhitespace(textContent);
-    if (!target) return actual === '';
-    return actual.includes(target);
+    if (!(element instanceof HTMLElement) || !element.isConnected) return false;
+    const actual = element instanceof HTMLTextAreaElement ? element.value : element.innerText;
+    return normalizeWhitespace(actual) === normalizeWhitespace(expected);
   }
 
-  async function tryExecCommandInsert(element, text) {
-    if (!(element instanceof HTMLElement)) return false;
+  function tryNativeInsertion(editor, text) {
+    if (!editor.isConnected || document.activeElement !== editor) return false;
+    const selection = window.getSelection();
+    if (!selection) return false;
     try {
-      element.focus({ preventScroll: true });
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      // The command edits the document selection. Keep it inside the intended
+      // composer even when Gemini replaces the editor during hydration.
+      if (!selection.rangeCount || !editor.contains(selection.getRangeAt(0).commonAncestorContainer)) return false;
+      return document.execCommand('insertText', false, text);
     } catch {
-      try { element.focus(); } catch { /* ignore */ }
-    }
-    await wait(20);
-    try { document.execCommand('selectAll', false); } catch { /* ignore */ }
-    await wait(10);
-    let inserted = false;
-    try {
-      inserted = document.execCommand('insertText', false, String(text || ''));
-    } catch {
-      inserted = false;
-    }
-    await wait(60);
-    return inserted || editorTextMatches(element, text);
-  }
-
-  async function applyTextToEditor(element, text, warnings) {
-    if (!(element instanceof HTMLElement)) {
-      throw new Error('Gemini editor element not found');
-    }
-    simulateFocusSequence(element);
-    await wait(40);
-
-    if (element instanceof HTMLTextAreaElement) {
-      setTextareaText(element, text);
-      return;
-    }
-
-    try {
-      setContentEditableText(element, text);
-    } catch (error) {
-      warnings.push(`Gemini editor text insert error: ${String(error ?? 'unknown error')}`);
-    }
-
-    if (editorTextMatches(element, text)) {
-      return;
-    }
-
-    const execOk = await tryExecCommandInsert(element, text);
-    if (execOk) {
-      return;
-    }
-
-    try {
-      element.textContent = String(text ?? '');
-      element.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
-    } catch {
-      /* ignore */
-    }
-
-    if (!editorTextMatches(element, text)) {
-      warnings.push('Gemini editor did not confirm text insertion');
+      return false;
     }
   }
 
-  const SEND_BUTTON_SELECTORS = [
-    'button.send-button',
-    'button[data-testid*="send"]',
-    '[role="button"][data-testid*="send"]',
-    'button[aria-label*="send" i]',
-    '[role="button"][aria-label*="send" i]',
-    'button[aria-label*="submit" i]',
-    'button[type="submit"]',
-  ];
-
-  function getSendButtonCandidates() {
-    const seen = new Set();
-    const candidates = [];
-    const push = (el) => {
-      if (!(el instanceof HTMLElement)) return;
-      if (seen.has(el)) return;
-      if (!visible(el)) return;
-      candidates.push(el);
-      seen.add(el);
-    };
-
-    for (const sel of SEND_BUTTON_SELECTORS) {
-      const nodes = Array.from(document.querySelectorAll(sel));
-      for (const node of nodes) {
-        if (!(node instanceof HTMLElement)) continue;
-        push(node);
-        const button = node.closest('button, [role="button"]');
-        if (button instanceof HTMLElement) push(button);
+  async function prepareComposer(text) {
+    let editor = await ensureEditorReady();
+    if (!editor) throw new Error('Gemini editor element not found');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      simulateFocusSequence(editor);
+      if (editor instanceof HTMLTextAreaElement) {
+        setTextareaText(editor, text);
+      } else if (!tryNativeInsertion(editor, text) || !editorTextMatches(editor, text)) {
+        setContentEditableText(editor, text);
       }
+      // Let Quill reconcile the input. Reinsert only if hydration replaced
+      // this node, and only before any submission action has been attempted.
+      await wait(60);
+      if (editorTextMatches(editor, text)) return editor;
+      const replacement = pickEditorCandidate();
+      if (!replacement || replacement === editor) break;
+      editor = replacement;
     }
+    throw new Error('Gemini did not retain the prompt in its composer');
+  }
 
-    const fallbackButtons = Array.from(document.querySelectorAll('button, [role="button"]'));
-    for (const btn of fallbackButtons) {
-      if (!(btn instanceof HTMLElement)) continue;
-      const text = (btn.textContent || '').toLowerCase();
-      const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-      if (text.includes('send') || aria.includes('send') || text.includes('submit')) {
-        push(btn);
+  async function waitForSendButtonEnabled(editor, timeout = 9000) {
+    const form = editor.closest('form');
+    return waitUntil(() => {
+      const buttons = (form || document).querySelectorAll('button, [role="button"]');
+      for (const button of buttons) {
+        if (!visible(button) || isDisabled(button)) continue;
+        const label = normalizeWhitespace(button.getAttribute('aria-label') || button.textContent);
+        if (/^(?:send|submit)(?: (?:message|prompt|query))?(?:\s*\(.*\))?$/i.test(label)) return button;
+        // Support icon-only send controls without choosing feedback, stop, or
+        // retry buttons from previous turns.
+        if (!label && (button.matches('.send-button, [data-testid="send-button"]') ||
+            (form && button.matches('button[type="submit"]')))) return button;
       }
-    }
-
-    return candidates;
-  }
-
-  function findSendButtonCandidate({ requireEnabled = false } = {}) {
-    const candidates = getSendButtonCandidates();
-    for (const btn of candidates) {
-      if (requireEnabled && isDisabled(btn)) continue;
-      return btn;
-    }
-    return null;
-  }
-
-  async function waitForSendButtonEnabled(timeout = 9000, interval = 120) {
-    try {
-      const button = await waitUntil(() => {
-        const candidate = findSendButtonCandidate();
-        if (candidate && !isDisabled(candidate)) return candidate;
-        return null;
-      }, timeout, interval);
-      return button instanceof HTMLElement ? button : null;
-    } catch {
       return null;
-    }
+    }, timeout, 120).catch(() => null);
   }
 
   const SUBMISSION_INDICATOR_PATTERN = /^(?:(?:start|begin|confirm)(?:ing)?\s+(?:deep\s+)?research|(?:stop\s+)?(?:generating|researching))(?:[.…]+)?$/i;
@@ -417,7 +340,6 @@
     if (isDisabled(sendButton)) return false;
     try { sendButton.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
     const beforeIndicators = visibleSubmissionIndicators();
-    await wait(40);
     simulateButtonClick(sendButton);
     // A provider click is intentionally single-shot. Retrying here can submit
     // the same prompt twice when the provider's receipt is delayed.
@@ -427,28 +349,14 @@
     });
   }
 
-  async function triggerKeyboardSendFallback(editor, beforeIndicators = new Set()) {
-    const target =
-      (editor && editor.isConnected ? editor : document.activeElement) ||
-      document.body ||
-      document.documentElement;
-    if (!(target instanceof HTMLElement)) return false;
-    const combos = [
-      { key: 'Enter', code: 'Enter' },
-      { key: 'Enter', code: 'Enter', metaKey: true },
-      { key: 'Enter', code: 'Enter', ctrlKey: true },
-    ];
-    for (const combo of combos) {
-      try {
-        target.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...combo }));
-        target.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, cancelable: true, ...combo }));
-      } catch {
-        /* ignore */
-      }
-      await wait(200);
-      if (hasSubmissionEvidence(editor, { beforeIndicators })) return true;
+  function triggerKeyboardSendFallback(editor) {
+    // An application can acknowledge Enter asynchronously. Submit once and
+    // wait for its receipt instead of replaying Enter with modifier keys.
+    for (const type of ['keydown', 'keyup']) {
+      editor.dispatchEvent(new KeyboardEvent(type, {
+        key: 'Enter', code: 'Enter', bubbles: true, cancelable: true,
+      }));
     }
-    return false;
   }
 
   // ---------------------------------------------------------------------------
@@ -592,14 +500,46 @@
     return findClickableByLabel(/\bmore\s+tools\b/i, { allowTextFallback: true });
   }
 
+  function isResearchToolsOpener(element) {
+    if (!(element instanceof HTMLElement) || !visible(element) || isDisabled(element)) return false;
+    const label = getElementLabel(element);
+    if (/\bupload\s*(?:&|and)\s*tools\b/i.test(label)) return true;
+    if (/^\s*\+(?:\s+\+)?\s*$/.test(label)) return true;
+    return /\b(?:open|show)\s+(?:upload\s*(?:&|and)\s*)?tools\b/i.test(label);
+  }
+
+  function findResearchToolsOpener() {
+    const direct = Array.from(document.querySelectorAll(
+      'button, [role="button"], [aria-label], [data-testid], [data-tooltip], [title]',
+    )).find((element) => isResearchToolsOpener(element));
+    if (direct instanceof HTMLElement) return direct;
+
+    return Array.from(document.querySelectorAll('button, [role="button"]')).find((element) => {
+      if (!(element instanceof HTMLElement) || !visible(element) || isDisabled(element)) return false;
+      const label = getElementLabel(element);
+      return /^\s*tools(?:\s+tools)?\s*$/i.test(label) ||
+        /^\s*toolbox(?:\s+toolbox)?\s*$/i.test(label);
+    }) || null;
+  }
+
   async function expandMoreToolsMenu() {
-    const moreTools = findMoreToolsMenuItem();
+    let moreTools = findMoreToolsMenuItem();
     if (!(moreTools instanceof HTMLElement)) return false;
 
-    const isExpanded = () =>
-      moreTools.getAttribute('aria-expanded') === 'true' ||
-      !!findDeepResearchButton();
+    const isExpanded = () => {
+      // An aria-expanded transition can precede the portal's actual submenu;
+      // require the Deep Research item itself before proceeding to click it.
+      return !!findDeepResearchButton();
+    };
     if (isExpanded()) return true;
+
+    // Some Gemini rollouts expand on click; the current portal menu requires
+    // ArrowRight. Try click first, then the keyboard path if needed.
+    try { simulateButtonClick(moreTools); } catch { /* ignore */ }
+    if (await waitUntil(() => isExpanded(), 700, 100).catch(() => false)) return true;
+
+    moreTools = findMoreToolsMenuItem();
+    if (!(moreTools instanceof HTMLElement)) return false;
 
     try {
       moreTools.focus({ preventScroll: true });
@@ -623,7 +563,7 @@
       /* ignore */
     }
 
-    return waitUntil(() => isExpanded(), 1800, 120).catch(() => false);
+    return waitUntil(() => isExpanded(), 2200, 120).catch(() => false);
   }
 
   async function enableDeepResearch() {
@@ -635,44 +575,28 @@
         return true;
       }
 
-      // Wait for the Tools button to appear (up to 10 seconds)
-      let firstButton = null;
-      const maxAttempts = 20;
-      for (let i = 0; i < maxAttempts; i++) {
-        firstButton = Array.from(document.querySelectorAll([
-          'button.toolbox-drawer-button',
-          '[aria-label*="tools" i]',
-          '[aria-label*="toolbox" i]',
-          'button[jsname*="tool" i]',
-          'button.mdc-button.mat-mdc-button-base.toolbox-drawer-button',
-          'button, [role="button"]',
-        ].join(','))).find((element) => {
-          if (!(element instanceof HTMLElement) || !visible(element)) return false;
-          const ariaLabel = (element.getAttribute('aria-label') || '').toLowerCase();
-          const text = (element.textContent || '').toLowerCase();
-          return ariaLabel.includes('tool') || text.includes('tools');
-        }) || null;
-
-        if (firstButton) {
-          console.log(`Found Tools button after ${i * 500}ms`);
-          break;
-        }
-
-        console.log(`Waiting for Tools button... attempt ${i + 1}/${maxAttempts}`);
-        await wait(500);
-      }
+      // The current layout uses a visible "+" / "Upload & tools" opener;
+      // older layouts expose a plain Tools button. Wait for either without
+      // clicking arbitrary provider controls during hydration.
+      const firstButton = await waitUntil(() => findResearchToolsOpener(), 10000, 160)
+        .catch(() => null);
 
       if (!firstButton) {
-        console.log('Could not find Tools button');
+        console.log('Could not find Gemini research tools opener');
         return false;
       }
 
-      console.log('Found toolbox/Tools button, clicking...', firstButton);
+      console.log('Found Gemini research tools opener, clicking...', firstButton);
       simulateButtonClick(firstButton);
 
-      // Wait for drawer to open
-      await wait(800);
-      console.log('Looking for Deep Research button in drawer...');
+      // The menu may be rendered in a portal after the click. Wait for either
+      // the direct item or the nested More tools item before expanding.
+      const menuReady = await waitUntil(
+        () => findDeepResearchButton() || findMoreToolsMenuItem(),
+        3500,
+        120,
+      ).catch(() => false);
+      if (!menuReady) console.log('Gemini research tools menu did not open immediately; continuing bounded lookup');
 
       let secondButton = findDeepResearchButton();
       if (!secondButton) {
@@ -689,7 +613,7 @@
       console.log('Found Deep Research button, clicking...', secondButton);
       simulateButtonClick(secondButton);
 
-      const activated = await waitUntil(() => isDeepResearchActive(), 2500, 120).catch(() => false);
+      const activated = await waitUntil(() => isDeepResearchActive(), 3500, 120).catch(() => false);
       if (activated) {
         console.log('✅ Deep Research mode successfully activated on Gemini');
         return true;
@@ -705,14 +629,11 @@
 
   async function addTextAndSend(messageText) {
     const warnings = [];
-    const editor = await ensureEditorReady(15000);
-    if (!editor) {
-      throw new Error('Gemini editor element not found');
+    const editor = await prepareComposer(messageText);
+    const sendButton = await waitForSendButtonEnabled(editor);
+    if (!editorTextMatches(editor, messageText)) {
+      throw new Error('The Gemini composer changed before the prompt could be sent');
     }
-
-    await applyTextToEditor(editor, messageText, warnings);
-
-    const sendButton = await waitForSendButtonEnabled(9000);
     if (sendButton) {
       const accepted = await clickSendButton(sendButton, editor);
       if (accepted) {
@@ -728,8 +649,8 @@
 
     warnings.push('Gemini send button not found or disabled; attempting keyboard fallback');
     const beforeIndicators = visibleSubmissionIndicators();
-    const keyboardSent = await triggerKeyboardSendFallback(editor, beforeIndicators);
-    const keyboardAccepted = keyboardSent && await waitForSubmissionAccepted(editor, 2500, 120, {
+    triggerKeyboardSendFallback(editor);
+    const keyboardAccepted = await waitForSubmissionAccepted(editor, 2500, 120, {
       beforeIndicators,
     });
     if (!keyboardAccepted) {
@@ -744,21 +665,6 @@
     return { ok: true, warnings };
   }
 
-  const GEMINI_MODEL_MATCHERS = {
-    deepThink: {
-      label: 'Pro Deep Think',
-      option: /\bdeep\s*think\b/i,
-      familyOption: /\b(?:gemini\s*)?(?:\d+(?:\.\d+)?\s*)?pro\b/i,
-      selector: /\b(mode|model|gemini|advanced|flash|pro|deep\s*think)\b/i,
-    },
-    pro: {
-      label: 'Pro',
-      option: /\b(?:gemini\s*)?(?:\d+(?:\.\d+)?\s*)?pro\b/i,
-      familyOption: /\b(?:gemini\s*)?(?:\d+(?:\.\d+)?\s*)?pro\b/i,
-      selector: /\b(mode|model|gemini|advanced|flash|pro|deep\s*think)\b/i,
-    },
-  };
-
   function getElementLabel(element) {
     if (!(element instanceof HTMLElement)) return '';
     return normalizeWhitespace(
@@ -771,37 +677,6 @@
         element.textContent || '',
       ].join(' ')
     );
-  }
-
-  function getModelSelectorButton(preferredModel) {
-    const config = GEMINI_MODEL_MATCHERS[preferredModel] || GEMINI_MODEL_MATCHERS.deepThink;
-    const excluded = /\b(tools?|toolbox|canvas|research|send|temporary|upload|attach)\b/i;
-    const directSelectors = [
-      'button[aria-label*="mode picker" i]',
-      'button[aria-label*="model" i]',
-      'button[aria-label*="currently" i]',
-      '[role="button"][aria-label*="mode picker" i]',
-      '[role="button"][aria-label*="model" i]',
-      '[role="button"][aria-label*="currently" i]',
-    ];
-
-    for (const selector of directSelectors) {
-      const direct = Array.from(document.querySelectorAll(selector)).find((element) => {
-        if (!(element instanceof HTMLElement)) return false;
-        if (!visible(element)) return false;
-        const label = getElementLabel(element);
-        return label && !excluded.test(label);
-      });
-      if (direct instanceof HTMLElement) return direct;
-    }
-
-    const buttons = Array.from(document.querySelectorAll('button'));
-    return buttons.find((button) => {
-      if (!(button instanceof HTMLElement) || !visible(button)) return false;
-      const label = getElementLabel(button);
-      if (!label || excluded.test(label)) return false;
-      return config.selector.test(label);
-    }) || null;
   }
 
   function getClickableAncestor(element) {
@@ -920,197 +795,6 @@
     return textMatch ? textMatch.element : null;
   }
 
-  function getModelOptionElement(preferredModel) {
-    const config = GEMINI_MODEL_MATCHERS[preferredModel] || GEMINI_MODEL_MATCHERS.deepThink;
-    const exclude = preferredModel === 'pro' ? /\b(deep\s*think|extended|flash)\b/i : null;
-    return findClickableByLabel(config.option, {
-      exclude,
-      allowTextFallback: preferredModel !== 'deepThink',
-    });
-  }
-
-  function getCurrentModelLabel(preferredModel) {
-    const selector = getModelSelectorButton(preferredModel);
-    return selector ? getElementLabel(selector) : '';
-  }
-
-  function pageIndicatesModel(preferredModel) {
-    const label = getCurrentModelLabel(preferredModel);
-    if (!label) return false;
-    if (preferredModel === 'deepThink') return /\bdeep\s*think\b/i.test(label);
-    if (preferredModel === 'pro') {
-      return /\bpro\b/i.test(label) && !/\b(deep\s*think|extended)\b/i.test(label);
-    }
-    const config = GEMINI_MODEL_MATCHERS[preferredModel] || GEMINI_MODEL_MATCHERS.deepThink;
-    return config.option.test(label);
-  }
-
-  async function openModelMenu(preferredModel) {
-    const config = GEMINI_MODEL_MATCHERS[preferredModel] || GEMINI_MODEL_MATCHERS.deepThink;
-    const modelButton = getModelSelectorButton(preferredModel);
-
-    if (!modelButton) {
-      throw new Error(`Gemini model selector not found for ${config.label}`);
-    }
-
-    console.log('Found Gemini model selector button, clicking it');
-    modelButton.click();
-    await wait(500);
-    return modelButton;
-  }
-
-  async function selectProFamily(preferredModel, { required = false } = {}) {
-    const config = GEMINI_MODEL_MATCHERS[preferredModel] || GEMINI_MODEL_MATCHERS.deepThink;
-    const currentLabel = getCurrentModelLabel(preferredModel);
-    if (/\bpro\b/i.test(currentLabel)) return { ok: true, selected: false, alreadyActive: true };
-
-    await openModelMenu(preferredModel);
-
-    const option = findClickableByLabel(config.familyOption || config.option, {
-      exclude: /\b(deep\s*think|extended|flash)\b/i,
-    });
-
-    if (!option) {
-      const message = `Gemini Pro model option not found`;
-      try { document.body.click(); } catch {}
-      await wait(300);
-      if (required) throw new Error(message);
-      return { ok: false, selected: false, warning: message };
-    }
-
-    console.log('Found Gemini Pro model option, clicking it');
-    option.click();
-    await wait(600);
-    return { ok: true, selected: true };
-  }
-
-  async function selectThinkingLevel(level, { required = false } = {}) {
-    const normalizedLevel = String(level || '').trim();
-    if (!normalizedLevel) return { ok: true, selected: false };
-
-    const target =
-      normalizedLevel === 'Deep Think'
-        ? /\bdeep\s*think\b/i
-        : new RegExp(`\\b${normalizedLevel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
-
-    const currentLabel = getCurrentModelLabel('deepThink') || getCurrentModelLabel('pro');
-    if (target.test(currentLabel) && normalizedLevel === 'Deep Think') {
-      return { ok: true, selected: false, alreadyActive: true };
-    }
-    if (normalizedLevel === 'Standard' && pageIndicatesModel('pro')) {
-      return { ok: true, selected: false, alreadyActive: true };
-    }
-
-    await openModelMenu(normalizedLevel === 'Deep Think' ? 'deepThink' : 'pro');
-
-    const thinkingMenu = findClickableByLabel(/\bthinking\s+level\b/i);
-    if (thinkingMenu) {
-      console.log('Opening Gemini thinking level submenu');
-      thinkingMenu.click();
-      await wait(400);
-    }
-
-    const option = findClickableByLabel(target, {
-      exclude: normalizedLevel === 'Standard' ? /\b(deep\s*think|extended)\b/i : null,
-    });
-
-    if (!option) {
-      const message = `Gemini ${normalizedLevel} thinking option not found`;
-      try { document.body.click(); } catch {}
-      await wait(300);
-      if (required) throw new Error(message);
-      return { ok: false, selected: false, warning: message };
-    }
-
-    console.log(`Found Gemini ${normalizedLevel} thinking option, clicking it`);
-    option.click();
-    await wait(700);
-    return { ok: true, selected: true };
-  }
-
-  async function selectPreferredModel(preferredModel = 'deepThink', { required = false } = {}) {
-    const config = GEMINI_MODEL_MATCHERS[preferredModel] || GEMINI_MODEL_MATCHERS.deepThink;
-    if (pageIndicatesModel(preferredModel)) {
-      return { ok: true, selected: false, alreadyActive: true };
-    }
-
-    console.log(`Looking for Gemini model selector for ${config.label}`);
-
-    if (preferredModel === 'deepThink') {
-      await openModelMenu(preferredModel);
-      const flatOption = getModelOptionElement(preferredModel);
-      if (flatOption) {
-        console.log(`Found flat Gemini ${config.label} option, clicking it`);
-        flatOption.click();
-        await wait(700);
-      } else {
-        try { document.body.click(); } catch {}
-        await wait(200);
-        await selectProFamily(preferredModel, { required });
-        await selectThinkingLevel('Deep Think', { required });
-      }
-    } else if (preferredModel === 'pro') {
-      await selectProFamily(preferredModel, { required });
-      await selectThinkingLevel('Standard', { required: false });
-    } else {
-      await openModelMenu(preferredModel);
-      const option = getModelOptionElement(preferredModel);
-      if (!option) {
-        const message = `Gemini ${config.label} option not found`;
-        try { document.body.click(); } catch {}
-        await wait(300);
-        if (required) throw new Error(message);
-        console.log(`${message}; proceeding with current model`);
-        return { ok: false, selected: false, warning: message };
-      }
-      console.log(`Found Gemini ${config.label} option, clicking it`);
-      option.click();
-      await wait(500);
-    }
-
-    if (!pageIndicatesModel(preferredModel)) {
-      const message = `Gemini ${config.label} selection could not be confirmed`;
-      if (required) throw new Error(message);
-      return { ok: false, selected: true, warning: message };
-    }
-
-    return { ok: true, selected: true };
-  }
-
-  async function selectModelAndProceed(
-    messageText,
-    { preferredModel = 'deepThink', requiredModel = false } = {}
-  ) {
-    let modelResult;
-    try {
-      modelResult = await selectPreferredModel(preferredModel, { required: requiredModel });
-    } catch (error) {
-      // Model menus are account- and rollout-specific. A missing legacy Pro
-      // or Thinking control must not prevent a prompt from reaching the
-      // current composer; preserve the failure as a warning and continue.
-      modelResult = {
-        ok: false,
-        selected: false,
-        warning: `Gemini model selection unavailable; using the current model (${String(error ?? 'unknown error')})`,
-      };
-    }
-
-    const result = await addTextAndSend(messageText);
-    if (modelResult?.warning) {
-      result.warnings = [modelResult.warning, ...(result.warnings || [])];
-    }
-    return result;
-  }
-
-  async function selectModelAndPasteOnly(messageText, { preferredModel = 'pro' } = {}) {
-    try {
-      await selectPreferredModel(preferredModel, { required: false });
-      return await addTextOnly(messageText);
-    } catch (error) {
-      throw new Error(`Error selecting model: ${error}`);
-    }
-  }
-
   async function addTextOnly(
     messageText,
     {
@@ -1119,12 +803,7 @@
     } = {},
   ) {
     const warnings = [];
-    const editor = await ensureEditorReady(15000);
-    if (!editor) {
-      throw new Error('Gemini editor element not found');
-    }
-
-    await applyTextToEditor(editor, messageText, warnings);
+    await prepareComposer(messageText);
     warnings.push(error);
     return { ok: false, error, warnings, pastedOnly: true, reason };
   }
@@ -1303,49 +982,60 @@
     }
   }
 
-  async function waitForAndClickResearchConfirm() {
-    try {
-      console.log('Starting to wait for Deep Research confirm button...');
-      const maxAttempts = 30; // 15 seconds (30 * 500ms)
+  const RESEARCH_CONFIRM_TIMEOUT_MS = 60_000;
+  const RESEARCH_PROGRESS_PATTERN = /^(?:you said start research|researching|(?:deep )?research(?: report)? (?:is )?(?:in progress|started|running|ready|complete))$/i;
+  const RESEARCH_CONFIRM_PATTERN = /^(?:start|begin|confirm|continue|proceed)\s+(?:deep\s+)?research$/i;
+  const RESEARCH_PLAN_ERROR_PATTERN = /(?:deep\s+research|research\s+plan).*(?:failed|error|unavailable|could\s+not|couldn't)|(?:failed|error|unavailable).*(?:deep\s+research|research\s+plan)/i;
 
-      for (let i = 0; i < maxAttempts; i++) {
-        // Look for the confirm button with multiple selectors
-        const confirmButton = document.querySelector('button.confirm-button') ||
-                             document.querySelector('button.mdc-button.mat-mdc-button-base.confirm-button') ||
-                             document.querySelector('button.mdc-button.mat-mdc-button-base.confirm-button.mdc-button--unelevated.mat-mdc-unelevated-button.mat-primary.ng-star-inserted') ||
-                             Array.from(document.querySelectorAll('button')).find(b => {
-                               const text = normalizeWhitespace(b.textContent || '').toLowerCase();
-                               const aria = normalizeWhitespace(b.getAttribute('aria-label') || '').toLowerCase();
-                               const classes = b.className || '';
-                               const label = `${text} ${aria}`;
-                               if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-                               if (/\btry again without deep research\b/.test(label)) return false;
-                               return /\b(start|begin|confirm|continue|proceed)\s+(deep\s+)?research\b/.test(label) ||
-                                      /\b(confirm|continue|proceed)\b/.test(label) && classes.includes('confirm-button');
-                             });
+  function matchingResearchControls(selector, pattern) {
+    return Array.from(document.querySelectorAll(selector)).filter(element =>
+      element instanceof HTMLElement && visible(element) && (
+        pattern.test(normalizeWhitespace(element.getAttribute('aria-label'))) ||
+        pattern.test(normalizeWhitespace(element.textContent))
+      ));
+  }
 
-        if (confirmButton && !confirmButton.disabled && confirmButton.getAttribute('aria-disabled') !== 'true') {
-          console.log(`Found Deep Research confirm button after ${(i * 500) / 1000} seconds, clicking...`);
-          simulateButtonClick(confirmButton);
-          await wait(250);
-          console.log('✅ Deep Research plan confirmed successfully');
-          return true;
-        }
+  function researchProgress() {
+    // Gemini renders the submitted "Start research" turn in an h5. Ordinary
+    // generation (including writing the plan) also shows a Stop response button.
+    return matchingResearchControls(
+      '[role="status"], [aria-live], [role="heading"], h1, h2, h3, h4, h5, h6',
+      RESEARCH_PROGRESS_PATTERN,
+    );
+  }
 
-        // Log progress every 5 seconds
-        if (i > 0 && i % 10 === 0) {
-          console.log(`Still waiting for Deep Research confirm button... ${(i * 500) / 1000}s elapsed`);
-        }
+  function researchConfirmButtons() {
+    return matchingResearchControls('button, [role="button"]', RESEARCH_CONFIRM_PATTERN);
+  }
 
-        await wait(500);
-      }
-
-      console.log('Deep Research confirm button did not appear within 15 seconds');
-      return false;
-    } catch (error) {
-      console.log('Error while waiting for Deep Research confirm button:', error);
-      return false;
+  function hasResearchPlanError() {
+    for (const element of document.querySelectorAll(
+      '[role="alert"], [aria-live="assertive"], [data-error], [data-error-message]',
+    )) {
+      if (!(element instanceof HTMLElement) || !visible(element)) continue;
+      const message = normalizeWhitespace(`${element.getAttribute('aria-label') || ''} ${element.textContent || ''}`);
+      if (RESEARCH_PLAN_ERROR_PATTERN.test(message)) return true;
     }
+    return false;
+  }
+
+  async function waitForResearchStart(beforeProgress, beforeConfirm) {
+    const deadline = Date.now() + RESEARCH_CONFIRM_TIMEOUT_MS;
+    let clicked = false;
+    while (Date.now() < deadline) {
+      if (researchProgress().some(element => !beforeProgress.has(element))) return true;
+      if (hasResearchPlanError()) return false;
+      if (!clicked) {
+        const button = researchConfirmButtons().find(element =>
+          !beforeConfirm.has(element) && !isDisabled(element));
+        if (button) {
+          clicked = true;
+          simulateButtonClick(button);
+        }
+      }
+      await wait(250);
+    }
+    return false;
   }
 
   async function automateGeminiChat(messageText, enableResearch, enableIncognito) {
@@ -1382,20 +1072,31 @@
       // Step 2: Check if we need to enable Deep Research or Canvas
       if (enableResearch === 'Yes') {
         console.log('Research mode requested, will enable Deep Research');
-        // Enable research before model selection to avoid dropdown conflicts
+        // Enable research independently; submit with the currently selected
+        // Gemini model rather than opening an optional legacy picker.
         const researchSuccess = await enableDeepResearch();
 
         if (researchSuccess) {
-          // Successfully enabled Deep Research, continue with model selection and submission
-          const result = await selectModelAndProceed(messageText, {
-            preferredModel: 'pro',
-            requiredModel: false,
-          });
-          const confirmed = await waitForAndClickResearchConfirm();
-          if (!confirmed) {
+          const beforeProgress = new Set(researchProgress());
+          const beforeConfirm = new Set(researchConfirmButtons());
+          const result = await addTextAndSend(messageText);
+          if (!result.ok) {
             result.warnings = [
               ...(result.warnings || []),
-              'Gemini Deep Research plan was submitted but the Start research button was not confirmed',
+              'Gemini Deep Research plan was not advanced because prompt submission was not confirmed; check the Gemini tab before retrying',
+            ];
+            result.researchState = 'submission-unconfirmed';
+            return addWarnings(result);
+          }
+
+          const started = await waitForResearchStart(beforeProgress, beforeConfirm);
+          if (started) {
+            result.researchState = 'started';
+          } else {
+            result.researchState = 'awaiting-confirmation';
+            result.warnings = [
+              ...(result.warnings || []),
+              'Gemini Deep Research plan was submitted, but start confirmation was not observed; check the Gemini tab before retrying',
             ];
           }
           return addWarnings(result);
@@ -1403,16 +1104,10 @@
 
         // Failed to enable Deep Research - paste text but DON'T submit
         console.log('⚠️ Could not enable Deep Research mode. Pasting prompt without submitting.');
-        return addWarnings(await selectModelAndPasteOnly(messageText, { preferredModel: 'pro' }));
+        return addWarnings(await addTextOnly(messageText));
       } else {
-        console.log('Regular mode requested, preferring Gemini Pro Deep Think when available');
-        return addWarnings(await selectModelAndProceed(messageText, {
-          preferredModel: 'deepThink',
-          // Model labels and thinking controls vary across Gemini rollouts.
-          // Selection is best effort; the current composer remains usable
-          // when this account exposes a model such as Neon instead.
-          requiredModel: false,
-        }));
+        console.log('Regular mode requested; submitting with the current Gemini model');
+        return addWarnings(await addTextAndSend(messageText));
       }
     } catch (error) {
       if (
@@ -1450,7 +1145,6 @@
     submit: async ({ prompt, options }) => {
       const authenticationError = geminiAuthenticationError();
       if (authenticationError) throw new Error(authenticationError);
-      await ensureEditorReady(15000).catch(() => {});
       const research = options && options.research ? 'Yes' : 'No';
       const incognito = options && options.incognito ? 'Yes' : 'No';
       return automateGeminiChat(String(prompt || ''), research, incognito);
