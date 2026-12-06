@@ -870,8 +870,12 @@ async function waitForContentRouter(tabId, timeoutMs = 8000) {
  * Send an injection request to a content script in a specific tab.
  * Payload: { mode: 'submit'|'followup', prompt: string, options?: { research?: boolean, incognito?: boolean } }
  */
-async function injectIntoTab(tabId, providerKey, payload, timeoutMs = DEFAULT_INJECTION_TIMEOUT_MS) {
+async function injectIntoTab(tabId, providerKey, payload) {
   const injectPayload = payload;
+  // Gemini may still be preparing its plan a minute after a research prompt arrives.
+  const timeoutMs = providerKey === 'GEMINI' && payload.mode === 'submit' && payload.options?.research
+    ? GEMINI_RESEARCH_INJECTION_TIMEOUT_MS
+    : DEFAULT_INJECTION_TIMEOUT_MS;
 
   const payloadForLog =
     injectPayload && typeof injectPayload === 'object'
@@ -1188,15 +1192,11 @@ async function handleNewSession(sessionId, title, providers, prompt, options, so
   await Promise.all(
     normalizedProviders.filter((provider) => openResults[provider]).map(async (provider) => {
       const tabId = openResults[provider].tabId;
-      // Gemini can spend a minute composing a plan before offering Start research.
-      const timeout = provider === 'GEMINI' && options?.research
-        ? GEMINI_RESEARCH_INJECTION_TIMEOUT_MS
-        : DEFAULT_INJECTION_TIMEOUT_MS;
       const res = await injectIntoTab(tabId, provider, {
         mode: 'submit',
         prompt,
         options: { research: !!options?.research, incognito: !!options?.incognito }
-      }, timeout);
+      });
       injections[provider] = res;
     })
   );

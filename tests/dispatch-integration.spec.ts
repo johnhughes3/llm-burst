@@ -477,3 +477,45 @@ test('keeps the Gemini plan instruction visible when research still needs confir
     await harness.close();
   }
 });
+
+test('direct Gemini Research dispatch waits for a slow plan and sends once', async () => {
+  const body = createGeminiFixture({ includeDeepResearchTool: true, researchPlanConfirmation: false });
+  const harness = await launchExtension([{ provider: 'GEMINI', body }]);
+  try {
+    const gemini = await harness.context.newPage();
+    await gemini.goto('https://gemini.google.com/app');
+    // Send from the extension's content script on the loopback page.
+    const devtools = await harness.context.newCDPSession(gemini);
+    let extensionContext: number | undefined;
+    devtools.on('Runtime.executionContextCreated', ({ context }) => {
+      if (context.origin === 'chrome-extension://' + harness.extensionId) extensionContext = context.id;
+    });
+    await devtools.send('Runtime.enable');
+    await expect.poll(() => extensionContext).toBeDefined();
+    const message = {
+      type: 'llmburst-inject',
+      provider: 'GEMINI',
+      mode: 'submit',
+      prompt: 'Research this example through direct dispatch',
+      options: { research: true },
+    };
+    const response = devtools.send('Runtime.evaluate', {
+      contextId: extensionContext,
+      expression: 'chrome.runtime.sendMessage(' + JSON.stringify(message) + ')',
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    const start = gemini.getByRole('button', { name: 'Start research' });
+    await expect(start).toBeDisabled();
+    await start.evaluate(button => {
+      setTimeout(() => {
+        button.removeAttribute('disabled');
+        button.removeAttribute('aria-disabled');
+      }, 46_000);
+    });
+    expect((await response).result.value).toMatchObject({ ok: true, researchState: 'started' });
+    expect(await gemini.evaluate(() => [window.__sendClicks, window.__researchStarted])).toEqual([1, 1]);
+  } finally {
+    await harness.close();
+  }
+});

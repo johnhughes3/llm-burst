@@ -438,22 +438,24 @@ test.describe('Gemini injector', () => {
     expect(await page.evaluate(() => window.__researchStarted)).toBe(0);
   });
 
-  test('requires post-confirmation research progress before reporting started', async ({ page }) => {
+  test('recognizes research starting when Gemini updates an existing plan status', async ({ page }) => {
     await loadGeminiInjector(page, {
       variant: 'legacy',
       includeDeepResearchTool: true,
       researchPlanConfirmation: true,
     });
     await page.evaluate(() => {
-      document.addEventListener('input', (event) => {
-        if (!(event.target instanceof HTMLElement) || event.target.id !== 'gemini-editor') return;
-        setTimeout(() => {
-          const status = document.createElement('div');
-          status.setAttribute('role', 'status');
-          status.textContent = 'Generating research plan';
-          document.body.appendChild(status);
-        }, 100);
-      }, { once: true });
+      const status = document.createElement('div');
+      status.setAttribute('role', 'status');
+      status.textContent = 'Generating research plan';
+      document.body.appendChild(status);
+      document.addEventListener('click', (event) => {
+        if (!(event.target instanceof HTMLButtonElement) || event.target.id !== 'start-research-button') return;
+        event.stopImmediatePropagation();
+        window.__researchStarted++;
+        event.target.disabled = true;
+        status.textContent = 'Researching';
+      }, true);
     });
 
     const result = await page.evaluate(async () => {
@@ -708,6 +710,37 @@ test.describe('Gemini injector', () => {
     );
     expect(await page.evaluate(() => window.__sendClicks)).toBe(0);
     expect(await page.evaluate(() => window.__lastComposerText)).toContain('No-op follow-up mentioning generating');
+  });
+
+  test('does not confirm a cleared composer or a matching turn from an earlier send', async ({ page }) => {
+    await loadGeminiInjector(page, { variant: 'legacy', submitOnSendClick: false });
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML('afterbegin', '<h5>You said Repeat this prompt</h5>');
+      document.getElementById('send-button')!.addEventListener('click', () => {
+        document.getElementById('gemini-editor')!.replaceChildren();
+      });
+    });
+    const result = await page.evaluate(() =>
+      window.llmBurst.injectors.GEMINI.followup({ prompt: 'Repeat this prompt' }));
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe('Gemini send action could not be confirmed');
+    expect(await page.evaluate(() => window.__sendClicks)).toBe(0);
+  });
+
+  test('recognizes a repeated prompt when Gemini adds a new matching turn', async ({ page }) => {
+    await loadGeminiInjector(page, { variant: 'legacy', submitOnSendClick: false });
+    await page.evaluate(() => {
+      const existing = document.createElement('h5');
+      existing.textContent = 'You said Repeat this prompt';
+      document.body.appendChild(existing);
+      document.getElementById('send-button')!.addEventListener('click', () => {
+        document.body.appendChild(existing.cloneNode(true));
+      });
+    });
+    const result = await page.evaluate(() =>
+      window.llmBurst.injectors.GEMINI.followup({ prompt: 'Repeat this prompt' }));
+    expect(result.ok).toBe(true);
+    await expect(page.getByRole('heading', { name: 'You said Repeat this prompt' })).toHaveCount(2);
   });
 
   test('waits for a delayed send receipt without clicking twice', async ({ page }) => {
