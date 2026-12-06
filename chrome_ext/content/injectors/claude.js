@@ -685,7 +685,7 @@
     }
   }
 
-  async function triggerKeyboardSendFallback(editor) {
+  async function triggerKeyboardSendFallback(editor, incognito) {
     const target =
       (editor && editor.isConnected ? editor : document.activeElement) ||
       document.body ||
@@ -707,6 +707,7 @@
     ];
 
     for (const combo of combos) {
+      requirePrivateComposer(incognito);
       try {
         target.dispatchEvent(
           new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...combo }),
@@ -1149,6 +1150,7 @@
 
   const INCOGNITO_ICON_SIGNATURES = ['look-around', '6.99951 8.66672', '10 2C 14.326', 'ghost'];
   const INCOGNITO_BUTTON_SELECTORS = [
+    'a[aria-label="Use incognito" i]',
     '[data-testid="incognito-mode-toggle"]',
     '[data-testid="composer-incognito-toggle"]',
     '[data-testid="composer-mode-incognito"]',
@@ -1158,38 +1160,11 @@
     'div[role="button"][data-testid*="incognito"]',
   ];
 
-  function isIncognitoActive() {
-    try {
-      if (typeof window !== 'undefined') {
-        let pathname = '';
-        try {
-          pathname = new URL(String(window.location.href || '')).pathname
-            .replace(/\/+$/, '')
-            .toLowerCase();
-        } catch {
-          // Fall through to the visible UI indicators for unusual document URLs.
-        }
-        // A dedicated /incognito route is an explicit mode boundary. A query
-        // parameter is not: the worker supplies it as a request, and Claude
-        // may restore a normal chat while leaving the URL untouched.
-        if (pathname === '/incognito' || pathname.endsWith('/incognito')) return true;
-      }
-      return isIncognitoUiActive();
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * Follow-ups must only reuse a chat whose private state is visible in the
-   * current document. The URL is deliberately excluded: the worker adds an
-   * incognito query parameter for private requests, but that parameter alone
-   * does not prove that Claude honored the mode (or that the tab still shows
-   * the intended chat).
-   */
   function isIncognitoUiActive() {
     try {
       const indicatorSelectors = [
+        'button[aria-label="Exit incognito" i]',
+        '[role="textbox"][contenteditable="true"][aria-label^="Incognito chat." i]',
         '[data-testid="incognito-mode-indicator"]',
         '[data-testid="incognito-mode-toggle"][data-state="active"]',
         '[data-testid="incognito-mode-toggle"][aria-pressed="true"]',
@@ -1206,8 +1181,7 @@
       ];
       if (
         indicatorSelectors.some((selector) => {
-          const element = document.querySelector(selector);
-          return element instanceof HTMLElement && visible(element);
+          return Array.from(document.querySelectorAll(selector)).some(visible);
         })
       ) {
         return true;
@@ -1303,78 +1277,27 @@
     return null;
   }
 
-  /**
-   * @param {number} [timeout]
-   * @param {number} [interval]
-   * @returns {Promise<HTMLElement | null>}
-   */
-  async function waitForIncognitoButton(timeout = 15000, interval = 150) {
-    return waitUntil(
-      () => {
-        const btn = findIncognitoButton();
-        return btn || false;
-      },
-      timeout,
-      interval,
+  async function enableIncognitoMode() {
+    const ready = await waitUntil(
+      () => isIncognitoUiActive() || findIncognitoButton(),
+      12000,
+      150,
     ).catch(() => null);
-  }
-
-  /**
-   * @param {number} [timeout]
-   */
-  async function verifyIncognitoEnabled(timeout = 6000) {
-    try {
-      await waitUntil(() => isIncognitoActive(), timeout, 200);
-      return true;
-    } catch {
-      return false;
+    if (ready === true) return { success: true };
+    if (!(ready instanceof HTMLElement)) {
+      return { success: false, warnings: ['Incognito button not found'] };
     }
+    await ensureElementInteractable(ready);
+    if (!isIncognitoUiActive() && ready.isConnected) simulateButtonClick(ready);
+    const active = await waitUntil(isIncognitoUiActive, 8000, 150).catch(() => false);
+    return active
+      ? { success: true }
+      : { success: false, warnings: ['Incognito activation could not be confirmed'] };
   }
 
-  async function enableIncognitoMode({ maxAttempts = 2, buttonTimeout = 6000 } = {}) {
-    const warnings = [];
-    try {
-      if (isIncognitoActive()) {
-        console.log('✅ Incognito mode already active');
-        return { success: true, alreadyEnabled: true, warnings };
-      }
-
-      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        console.log(`Attempt ${attempt}/${maxAttempts} to enable Incognito mode...`);
-
-        const button = await waitForIncognitoButton(buttonTimeout);
-        if (!(button instanceof HTMLElement)) {
-          warnings.push(`Incognito button not found (attempt ${attempt})`);
-          console.log('Incognito button not found within timeout');
-          continue;
-        }
-
-        await ensureElementInteractable(button);
-
-        simulateButtonClick(button);
-
-        const activated = await verifyIncognitoEnabled(8000);
-        if (activated) {
-          console.log('✅ Incognito mode successfully activated on Claude');
-          await wait(400); // allow UI to settle
-          await ensureEditorReady(12000).catch(() => null);
-          return { success: true, warnings };
-        }
-
-        warnings.push(`Incognito verification failed after click attempt ${attempt}`);
-        console.log('Incognito verification failed after click, retrying after short delay...');
-        await wait(800);
-      }
-
-      console.warn('Unable to confirm Incognito activation after retries');
-      warnings.push('Incognito activation could not be confirmed');
-      return { success: false, warnings };
-    } catch (error) {
-      console.error(`Error enabling Incognito mode: ${error}`);
-      return {
-        success: false,
-        warnings: [`Incognito mode error: ${String(error ?? 'unknown error')}`],
-      };
+  function requirePrivateComposer(incognito) {
+    if (incognito && !isIncognitoUiActive()) {
+      throw new Error('Claude Incognito chat is no longer active');
     }
   }
 
@@ -1464,7 +1387,7 @@
     }
   }
 
-  async function composeAndSendMessage(promptText, warnings) {
+  async function composeAndSendMessage(promptText, warnings, incognito) {
     const editor = await ensureEditorReady(25000);
     if (!editor) {
       throw new Error('Claude editor element not found');
@@ -1476,6 +1399,7 @@
     }
 
     try {
+      requirePrivateComposer(incognito);
       await applyTextToEditor(editor, String(promptText || ''), warnings);
     } catch (error) {
       if (error instanceof Error) {
@@ -1510,7 +1434,7 @@
       } else {
         warnings.push('Claude send control not found');
       }
-      const keyboardSuccess = await triggerKeyboardSendFallback(editor);
+      const keyboardSuccess = await triggerKeyboardSendFallback(editor, incognito);
       if (!keyboardSuccess) {
         throw new Error('Claude send control not available');
       }
@@ -1518,6 +1442,7 @@
     }
 
     await ensureElementInteractable(sendButton);
+    requirePrivateComposer(incognito);
     simulateButtonClick(sendButton);
     await wait(200);
   }
@@ -1582,7 +1507,7 @@
       await ensureEditorReady(15000).catch(() => null);
     }
 
-    await composeAndSendMessage(promptText, warnings);
+    await composeAndSendMessage(promptText, warnings, enableIncognito);
 
     return { ok: true, warnings };
   }
@@ -1601,7 +1526,7 @@
 
     const warnings = [];
     try {
-      await composeAndSendMessage(promptText, warnings);
+      await composeAndSendMessage(promptText, warnings, options.incognito);
       return { ok: true, warnings };
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error ?? 'unknown error'));

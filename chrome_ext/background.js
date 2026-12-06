@@ -49,7 +49,7 @@ const PROVIDERS = {
     key: 'CLAUDE',
     title: 'Claude',
     color: 'yellow',
-    urls: { base: 'https://claude.ai/new' }
+    urls: { base: 'https://claude.ai/new', incognito: 'https://claude.ai/new?incognito=true' }
   },
   GEMINI: {
     key: 'GEMINI',
@@ -530,10 +530,7 @@ function sanitizeTitle(title) {
 function getProviderUrl(providerKey, opts = {}) {
   const p = PROVIDERS[providerKey];
   if (!p) throw new Error(`Unknown provider: ${providerKey}`);
-  if (providerKey === 'CHATGPT') {
-    if (opts.incognito) return p.urls.incognito;
-    return p.urls.base;
-  }
+  if (opts.incognito && p.urls.incognito) return p.urls.incognito;
   return p.urls.base;
 }
 

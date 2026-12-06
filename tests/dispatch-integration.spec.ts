@@ -556,3 +556,30 @@ test('direct Gemini Research dispatch waits for a slow plan and sends once', asy
     await harness.close();
   }
 });
+
+test('opens Claude directly in incognito and sends without clicking Exit incognito', async () => {
+  const body = createClaudeFixture() + `<script>
+    if (location.search === '?incognito=true') {
+      const exit = document.createElement('button');
+      exit.setAttribute('aria-label', 'Exit incognito');
+      exit.textContent = 'Exit incognito';
+      exit.onclick = () => { window.__incognitoClicks++; exit.remove(); };
+      document.body.append(exit);
+    }
+  </script>`;
+  const harness = await launchExtension([{ provider: 'CLAUDE', body }]);
+  try {
+    const popup = await openPopup(harness);
+    await selectProviders(popup, ['CLAUDE']);
+    await setPromptAndTitle(popup, 'Private Claude example');
+    await popup.locator('label.toggle').filter({ hasText: /^Incognito$/ }).click();
+    await popup.locator('#sendButton').click();
+    const page = await waitForProviderPage(harness, 'CLAUDE');
+    await expect(page).toHaveURL('https://claude.ai/new?incognito=true');
+    await waitForFinalDispatchStatus(harness);
+    expect(await page.evaluate(() => [window.__sendClicks, window.__incognitoClicks])).toEqual([1, 0]);
+    expect(await page.evaluate(() => window.__lastComposerHtml)).toContain('Private Claude example');
+  } finally {
+    await harness.close();
+  }
+});

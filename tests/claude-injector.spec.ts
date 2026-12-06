@@ -169,6 +169,33 @@ test.describe('Claude injector', () => {
     expect(activeEditorId).toBe('composer-2');
   });
 
+  test('uses the current incognito link once and reuses the private composer for a follow-up', async ({ page }) => {
+    await loadClaudeInjector(page);
+    await page.evaluate(() => {
+      const link = document.createElement('a');
+      link.setAttribute('aria-label', 'Use incognito');
+      link.href = '?incognito=true';
+      link.textContent = 'Use incognito';
+      link.addEventListener('click', (event) => {
+        event.preventDefault();
+        window.__incognitoClicks++;
+        link.remove();
+        const editor = document.querySelector('.ProseMirror')!;
+        editor.setAttribute('role', 'textbox');
+        editor.setAttribute('aria-label', 'Incognito chat. Write your prompt to Claude');
+      });
+      document.body.prepend(link);
+    });
+    const result = await page.evaluate(async () => {
+      const claude = window.llmBurst.injectors.CLAUDE;
+      const options = { incognito: true };
+      const first = await claude.submit({ prompt: 'Private example', options });
+      const second = await claude.followup({ prompt: 'Private follow-up', options });
+      return [first.ok, second.ok, window.__incognitoClicks, window.__sendClicks];
+    });
+    expect(result).toEqual([true, true, 1, 2]);
+  });
+
   test('records warning when incognito toggle missing', async ({ page }) => {
     await loadClaudeInjector(page);
 
@@ -184,9 +211,7 @@ test.describe('Claude injector', () => {
     expect(result.code).toBe('CLAUDE_INCOGNITO_ACTIVATION_FAILED');
     expect(result.state).toBe('privacy-activation-failed');
     expect(result.warnings).toEqual([
-      'Incognito button not found (attempt 1)',
-      'Incognito button not found (attempt 2)',
-      'Incognito activation could not be confirmed',
+      'Incognito button not found',
       'Claude temporary chat could not be confirmed; prompt was not sent',
     ]);
     expect(await page.evaluate(() => window.__sendClicks)).toBe(0);
@@ -214,8 +239,6 @@ test.describe('Claude injector', () => {
     expect(result.ok).toBe(false);
     expect(result.error).toBe('Claude temporary chat could not be confirmed; prompt was not sent');
     expect(result.warnings).toEqual([
-      'Incognito verification failed after click attempt 1',
-      'Incognito verification failed after click attempt 2',
       'Incognito activation could not be confirmed',
       'Claude temporary chat could not be confirmed; prompt was not sent',
     ]);
