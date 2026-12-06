@@ -43,7 +43,7 @@
 
   async function ensureEditorReady(timeout = 15000) {
     return waitUntil(
-      () => document.querySelector('#prompt-textarea') || document.querySelector('.ProseMirror'),
+      () => getEditorElement(),
       timeout,
       100
     ).catch(() => null);
@@ -68,6 +68,7 @@
 
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
+    if (typeof u.visible === 'function' && !u.visible(el)) return false;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return false;
     const cs = window.getComputedStyle(el);
@@ -186,11 +187,32 @@
   }
 
   function getEditorElement() {
-    return document.querySelector('#prompt-textarea') ||
-           document.querySelector('[data-testid="prompt-textarea"]') ||
-           document.querySelector('.ProseMirror') ||
-           document.querySelector('[contenteditable="true"][role="textbox"]') ||
-           document.querySelector('[contenteditable="true"]');
+    const selectors = [
+      '#prompt-textarea',
+      '[data-testid="prompt-textarea"]',
+      '.ProseMirror',
+      '[contenteditable="true"][role="textbox"]',
+      '[contenteditable="true"]',
+      '[data-testid*="prompt" i]',
+      'form textarea',
+      'textarea[aria-label*="chat" i]',
+      'textarea[placeholder*="message" i]'
+    ];
+    const seen = new Set();
+    const candidates = [];
+    for (const selector of selectors) {
+      for (const candidate of document.querySelectorAll(selector)) {
+        if (seen.has(candidate)) continue;
+        seen.add(candidate);
+        candidates.push(candidate);
+      }
+    }
+    return candidates.find((candidate) => isVisible(candidate)) || null;
+  }
+
+  function getComposerRoot(editor = getEditorElement()) {
+    if (!(editor instanceof HTMLElement)) return null;
+    return editor.closest('form, [data-testid*="composer" i], [class*="composer" i]');
   }
 
   function editorTextMatches(element, expected) {
@@ -202,6 +224,15 @@
     }
     const actual = normalizeWhitespace(element.innerText || element.textContent || '');
     return target ? actual.includes(target) : actual === '';
+  }
+
+  function composerIsCleared(previousEditor) {
+    if (editorTextMatches(previousEditor, '')) return true;
+    // React may replace the contenteditable/textarea as part of submission.
+    // In that case the old node retains its text while the new composer is
+    // empty; treat the replacement as the successful send signal.
+    const currentEditor = getEditorElement();
+    return currentEditor !== previousEditor && editorTextMatches(currentEditor, '');
   }
 
   function isButtonDisabled(button) {
@@ -337,7 +368,7 @@
     '[role="button"][data-testid*="send" i]'
   ];
 
-  function getSendButtonCandidates() {
+  function getSendButtonCandidates(editor = null) {
     const seen = new Set();
     const candidates = [];
     const push = (element) => {
@@ -360,27 +391,41 @@
       if (/\b(send|submit)\b/i.test(label)) push(button);
     }
 
-    candidates.sort((a, b) => {
+    // Prefer the composer that owns the active editor. ChatGPT can render
+    // other visible "Send" buttons (for example in a share/settings panel),
+    // and a document-wide scan can otherwise submit the wrong control.
+    const composerRoot = editor instanceof HTMLElement
+      ? editor.closest('form, [data-testid*="composer" i], [class*="composer" i]')
+      : null;
+    const scopedCandidates = composerRoot
+      ? candidates.filter((candidate) => composerRoot.contains(candidate))
+      : candidates;
+    // If an editor has a known composer root, an empty scoped result means
+    // there is no valid send control for this editor; do not fall through to
+    // an unrelated document-level button.
+    const candidatesToSort = composerRoot ? scopedCandidates : candidates;
+
+    candidatesToSort.sort((a, b) => {
       const aDisabled = isButtonDisabled(a) ? 1 : 0;
       const bDisabled = isButtonDisabled(b) ? 1 : 0;
       if (aDisabled !== bDisabled) return aDisabled - bDisabled;
       return b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom;
     });
-    return candidates;
+    return candidatesToSort;
   }
 
-  function findSendButtonCandidate({ requireEnabled = false } = {}) {
-    for (const candidate of getSendButtonCandidates()) {
+  function findSendButtonCandidate({ requireEnabled = false, editor = null } = {}) {
+    for (const candidate of getSendButtonCandidates(editor)) {
       if (requireEnabled && isButtonDisabled(candidate)) continue;
       return candidate;
     }
     return null;
   }
 
-  async function waitForSendButtonEnabled(timeout = 9000, interval = 150) {
+  async function waitForSendButtonEnabled(timeout = 9000, interval = 150, editor = null) {
     const start = now();
     while (now() - start < timeout) {
-      const candidate = findSendButtonCandidate({ requireEnabled: true });
+      const candidate = findSendButtonCandidate({ requireEnabled: true, editor });
       if (candidate) return candidate;
       await sleep(interval);
     }
@@ -408,8 +453,10 @@
         // ignore keyboard fallback failures
       }
       await sleep(350);
-      const button = findSendButtonCandidate({ requireEnabled: false });
-      if (!button || isButtonDisabled(button) || editorTextMatches(editor, '')) {
+      // A missing/disabled send button is not evidence that the key event was
+      // handled. Only report success after the app has actually consumed the
+      // composer text (ChatGPT clears it after a successful send).
+      if (composerIsCleared(editor)) {
         return true;
       }
     }
@@ -417,6 +464,10 @@
   }
 
   async function submitComposerPrompt(messageText) {
+    if (!String(messageText || '').trim()) {
+      throw new Error('Prompt must not be empty');
+    }
+
     const ready = await ensureEditorReady(15000);
     const editorElement = getEditorElement() || ready;
     if (!(editorElement instanceof HTMLElement)) {
@@ -427,10 +478,14 @@
     await applyTextToEditor(editorElement, messageText);
     console.log('Text added to input');
 
-    const sendButton = await waitForSendButtonEnabled(9000);
+    const sendButton = await waitForSendButtonEnabled(9000, 150, editorElement);
     if (sendButton) {
       console.log('Found send button');
       await clickInteractable(sendButton);
+      const cleared = await waitUntil(() => composerIsCleared(editorElement), 4000, 100).catch(() => false);
+      if (!cleared) {
+        throw new Error('Send button clicked but composer was not cleared');
+      }
       console.log('Send button clicked');
       return;
     }
@@ -443,6 +498,73 @@
     }
 
     throw new Error('Send button not found or enabled after text insertion');
+  }
+
+  function isTemporaryChatActive() {
+    const activeSelectors = [
+      '[aria-label*="turn off temporary chat" i]',
+      '[data-testid*="temporary" i][aria-label*="turn off" i]',
+      '[aria-label*="temporary" i][aria-pressed="true"]',
+      '[aria-label*="temporary" i][data-state="on"]',
+      '[aria-label*="incognito" i][aria-pressed="true"]',
+      '[aria-label*="incognito" i][data-state="on"]',
+      '[data-testid*="temporary" i][aria-pressed="true"]',
+      '[data-testid*="temporary" i][data-state="on"]'
+    ];
+    if ([...document.querySelectorAll(activeSelectors.join(','))].some(isVisible)) return true;
+
+    // The temporary-chat URL is only a request to the app. ChatGPT can ignore
+    // it during a redirect or restore a normal conversation, so never treat
+    // the query string (or an extension-owned marker) as activation proof.
+    const statusText = /\btemporary\s+chat\b/i;
+    return [...document.querySelectorAll('h1, h2, h3, [role="heading"]')]
+      .filter(isVisible)
+      .some((heading) => statusText.test(normalizeText(heading.textContent || '')));
+  }
+
+  function findTemporaryChatControl() {
+    const controls = [...document.querySelectorAll(
+      'button, [role="button"], a[href], [data-testid*="temporary" i]'
+    )]
+      .map((element) => element.closest('button, [role="button"], a[href]') || element)
+      .filter((control, index, all) => (
+        control instanceof HTMLElement && isVisible(control) && all.indexOf(control) === index
+      ));
+    const editor = getEditorElement();
+    const editorRect = editor?.getBoundingClientRect();
+    const nearbyControls = editorRect
+      ? controls.filter((control) => {
+        const rect = control.getBoundingClientRect();
+        return Math.abs(rect.top - editorRect.top) <= 240 && rect.bottom >= editorRect.top - 40;
+      })
+      : controls;
+    const matchesTemporary = (control) => {
+      const label = normalizeText(`${control.getAttribute('aria-label') || ''} ${control.textContent || ''}`);
+      return /\b(?:temporary|incognito|private)\b/i.test(label);
+    };
+    return nearbyControls.find(matchesTemporary) || null;
+  }
+
+  async function enableTemporaryChatMode() {
+    if (isTemporaryChatActive()) {
+      console.log('Temporary Chat is already active');
+      return true;
+    }
+
+    const control = findTemporaryChatControl();
+    if (!control) {
+      console.warn('Temporary Chat control not found');
+      return false;
+    }
+
+    await clickInteractable(control);
+    const activated = await waitUntil(() => isTemporaryChatActive(), 5000, 120).catch(() => false);
+    if (!activated) {
+      console.warn('Temporary Chat click was not confirmed');
+      return false;
+    }
+    console.log('Temporary Chat enabled successfully');
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -463,46 +585,49 @@
               throw new Error('Research mode was requested but not activated; submission aborted');
             }
             console.log('Deep research mode enabled successfully');
-            setTimeout(submitPrompt, 1200);
-          } else {
-            submitPrompt();
+            await sleep(1200);
           }
+          await submitComposerPrompt(messageText);
         }
 
-        // INCOGNITO MODE HANDLING
-        if (useIncognito === 'Yes') {
-          try {
-            const buttons = document.querySelectorAll('button');
-            let found = false;
-            for (const button of buttons) {
-              const text = (button.textContent || '');
-              if (text.includes('Temporary')) {
-                button.click();
-                console.log('Temporary button clicked successfully');
-                found = true;
-                break;
-              }
+        (async () => {
+          if (useIncognito === 'Yes') {
+            const activated = await enableTemporaryChatMode();
+            if (!activated) {
+              throw new Error('Temporary Chat was requested but not activated; submission aborted');
             }
-            if (!found) {
-              console.log('Incognito button not found (continuing)');
-            }
-          } catch {
-            // ignore
+            // Let the composer remount after the mode switch before inserting
+            // text. This is also important when the URL was already temporary
+            // and only the editor is still loading.
+            await sleep(800);
           }
-
-          setTimeout(() => {
-            Promise.resolve(handleResearchAndPrompt()).catch(err => reject(err));
-          }, 800);
-        } else {
-          Promise.resolve(handleResearchAndPrompt()).catch(err => reject(err));
-        }
+          await handleResearchAndPrompt();
+          resolve();
+        })().catch((error) => reject(error));
 
         // Enable research mode by selecting Pro Research model
         async function enableDeepResearchMode() {
           console.log('🚀 Enabling Research: starting');
           const deadlineMs = 14000;
 
-          // 0) CDP trusted click with 3x retries (most reliable on fresh pages)
+          // 0) Current ChatGPT composer flow: Add files and more → Deep
+          // research. This is the user-facing path and is intentionally
+          // scoped to the active composer so sidebar Research links cannot
+          // masquerade as activation.
+          try {
+            const composerResult = await selectViaComposerPlus();
+            if (composerResult.ok) return true;
+            if (composerResult.available) {
+              console.warn('[PlusMenu] Composer research action was present but activation was not confirmed');
+              return false;
+            }
+          } catch (e) {
+            console.warn('[PlusMenu] Composer path failed:', e);
+            return false;
+          }
+
+          // 1) Legacy CDP trusted click with 3x retries. Use it only when
+          // the current composer path is unavailable.
           try {
             if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
               // Try CDP up to 3 times with increasing delays for page load
@@ -547,7 +672,7 @@
             console.warn('[CDP] Exception:', e);
           }
 
-          // 1) Primary: Model selector menu
+          // 2) Legacy model selector menu
           try {
             const ok = await withRetries(async (attempt) => {
               console.log(`[ModelMenu] Attempt ${attempt}`);
@@ -582,7 +707,7 @@
             console.warn('[ModelMenu] Failed:', e?.code || e);
           }
 
-          // 2) Secondary: Model selector with keyboard navigation
+          // 3) Legacy model selector with keyboard navigation
           try {
             const ok = await withRetries(async (attempt) => {
               console.log(`[ModelKB] Attempt ${attempt}`);
@@ -631,15 +756,7 @@
             console.warn('[ModelKB] Failed:', e?.code || e);
           }
 
-          // 3) Composer "+" → Deep research menu
-          try {
-            const ok = await selectViaComposerPlus();
-            if (ok) return true;
-          } catch (e) {
-            console.warn('[PlusMenu] Failed:', e);
-          }
-
-          // 4) Slash command fallback
+          // 4) Legacy slash command fallback
           try {
             const ok = await slashCommandFallback();
             if (ok) return true;
@@ -669,8 +786,12 @@
 
             // Strong signal 0: Composer pill indicating Research mode
             const hasResearchPill = () => {
-              // Look for an explicit composer mode pill or tag labelled "Research"
-              const nodes = document.querySelectorAll(
+              // Look only inside the active composer. A sidebar can contain
+              // several Research project links and must never count as mode
+              // activation.
+              const composerRoot = getComposerRoot();
+              if (!composerRoot) return false;
+              const nodes = composerRoot.querySelectorAll(
                 'button.__composer-pill[aria-label*="research" i], [aria-label*="research" i].__composer-pill, .composer-mode-pill, [data-testid*="research" i]'
               );
               for (const n of nodes) {
@@ -719,42 +840,70 @@
           }
 
           async function selectViaComposerPlus() {
-            let plusButton = document.querySelector('[data-testid="composer-plus-btn"]');
-            if (!plusButton) {
-              const buttons = document.querySelectorAll('button');
-              for (const button of buttons) {
-                const ariaLabel = (button.getAttribute('aria-label') || '').toLowerCase();
-                const hasIcon = button.querySelector('svg path[d*="M12 5v14M5 12h14"]') ||
-                               button.querySelector('svg path[d*="M19 12h-14M12 19v-14"]');
-                if (ariaLabel.includes('attach') || ariaLabel.includes('plus') || ariaLabel.includes('more') || hasIcon) {
-                  const inputArea = document.querySelector('#prompt-textarea, .ProseMirror');
-                  if (inputArea) {
-                    const inputRect = inputArea.getBoundingClientRect();
-                    const buttonRect = button.getBoundingClientRect();
-                    if (Math.abs(buttonRect.top - inputRect.top) < 200) {
-                      plusButton = button;
-                      break;
-                    }
-                  }
-                }
-              }
-            }
-            if (!plusButton) return false;
+            const composerRoot = getComposerRoot();
+            if (!composerRoot) return { available: false, ok: false };
+
+            const controls = [...composerRoot.querySelectorAll('button, [role="button"]')]
+              .filter((control) => isVisible(control) && !isButtonDisabled(control));
+            const plusButton = controls.find((button) => {
+              const testId = normalizeText(button.getAttribute('data-testid') || '');
+              const label = normalizeText(`${button.getAttribute('aria-label') || ''} ${button.textContent || ''}`);
+              const hasPlusIcon = button.querySelector('svg path[d*="M12 5v14"], svg path[d*="M19 12h-14"], svg path[d*="M12 19v-14"]');
+              return testId === 'composer-plus-btn' || /add files and more|attach|plus|more/i.test(label) || !!hasPlusIcon;
+            });
+            if (!plusButton) return { available: false, ok: false };
 
             console.log('[PlusMenu] Found plus button, clicking...');
             await clickInteractable(plusButton);
 
-            const menu = await waitForVisible('[role="menu"], [data-radix-portal], [role="listbox"], .popover-content, [data-state="open"]', { timeoutMs: 3000 });
-            if (!menu) return false;
+            const menu = await waitForComposerResearchPanel(3000);
+            if (!menu) return { available: true, ok: false };
 
             await waitForStableSubtree(menu, { stableForMs: 150, timeoutMs: 1000 });
 
-            const deepResearchItem = findMenuItemByText(menu, /\b(deep\s*)?research\b/i);
-            if (!deepResearchItem) return false;
+            const deepResearchItem = isComposerResearchAction(menu)
+              ? menu
+              : findMenuItemByText(menu, /\bdeep\s*research\b/i);
+            if (!deepResearchItem) return { available: true, ok: false };
 
             console.log('[PlusMenu] Clicking Deep research option...');
             await clickInteractable(deepResearchItem);
-            return await verifyResearchActive({ deadlineMs: 4000 });
+            return { available: true, ok: await verifyResearchActive({ deadlineMs: 4000 }) };
+          }
+
+          async function waitForComposerResearchPanel(timeoutMs = 3000) {
+            const start = now();
+            const selectors = [
+              '[data-testid*="composer" i] [role="menu"]',
+              '[data-testid*="composer" i][role="menu"]',
+              '[data-testid*="composer" i][data-state="open"]',
+              '[role="menu"][data-state="open"]',
+              '[role="listbox"][data-state="open"]',
+              '.popover-content[data-state="open"]',
+              '[data-radix-portal][data-state="open"]'
+            ].join(',');
+            while (now() - start < timeoutMs) {
+              const directAction = [...document.querySelectorAll('button, [role="button"], [role="menuitem"]')]
+                .find((candidate) => isComposerResearchAction(candidate));
+              if (directAction) return directAction;
+
+              const candidates = [...document.querySelectorAll(selectors)]
+                .filter(isVisible)
+                .filter((candidate) => {
+                  const text = normalizeText(candidate.textContent || '');
+                  return /\bdeep\s*research\b/i.test(text) && /get a detailed report/i.test(text);
+                })
+                .sort((a, b) => a.textContent.length - b.textContent.length);
+              if (candidates[0]) return candidates[0];
+              await sleep(50);
+            }
+            return null;
+          }
+
+          function isComposerResearchAction(element) {
+            if (!(element instanceof HTMLElement) || !isVisible(element)) return false;
+            const text = normalizeText(`${element.getAttribute('aria-label') || ''} ${element.textContent || ''}`);
+            return /\bdeep\s*research\b/i.test(text) && /get a detailed report/i.test(text);
           }
         }
 
@@ -883,14 +1032,6 @@
           }
         }
 
-        // Function to submit the prompt
-        function submitPrompt() {
-          submitComposerPrompt(messageText)
-            .then(resolve)
-            .catch((e) => {
-              reject(e?.message || String(e));
-            });
-        }
       } catch (error) {
         reject(`Error: ${error}`);
       }
@@ -922,7 +1063,10 @@
       const incognito = options && options.incognito ? 'Yes' : 'No';
       return automateOpenAIChat(String(prompt || ''), research, incognito);
     },
-    followup: async ({ prompt }) => {
+    followup: async ({ prompt, options }) => {
+      if (options?.incognito && !isTemporaryChatActive()) {
+        throw new Error('Temporary Chat is required for a private follow-up; active private chat was not confirmed');
+      }
       await ensureEditorReady(15000).catch(() => {});
       return chatGPTFollowUpMessage(String(prompt || ''));
     }

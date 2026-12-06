@@ -19,6 +19,13 @@ const ALLOWED_COLORS = new Set([
 ]);
 
 const DEFAULT_COLOR = 'blue';
+const LAST_DISPATCH_STATUS_KEY = 'lastDispatchStatus';
+const UNCONFIRMED_DELIVERY_MESSAGE = 'Delivery could not be confirmed; check the provider tab before resending.';
+// Provider setup can include editor hydration, mode selection, and trusted UI
+// confirmation. Keep the one delivery attempt alive long enough for those
+// steps, but do not replay a message after an uncertain timeout.
+const DEFAULT_INJECTION_TIMEOUT_MS = 45_000;
+const GEMINI_RESEARCH_INJECTION_TIMEOUT_MS = 120_000;
 const EXTENSION_VERSION = (() => {
   try {
     return chrome?.runtime?.getManifest?.().version || 'unknown';
@@ -34,9 +41,8 @@ const PROVIDERS = {
     title: 'ChatGPT',
     color: 'green',
     urls: {
-      base: 'https://chatgpt.com/?model=gpt-5-pro',
-      incognito: 'https://chatgpt.com/?temporary-chat=true&model=gpt-5-thinking',
-      research: 'https://chatgpt.com/g/g-p-68034199ee048191a6fe21d2dacdef09-research-prompts/project?model=gpt-5-pro'
+      base: 'https://chatgpt.com/',
+      incognito: 'https://chatgpt.com/?temporary-chat=true'
     }
   },
   CLAUDE: {
@@ -505,326 +511,6 @@ async function enableChatGPTResearchViaCDP(tabId, { timeoutMs = 6000 } = {}) {
   }
 }
 
-function buildGeminiEval(body) {
-  return `(() => {
-    const normalizeText = (s) => (s || '').replace(/\\s+/g, ' ').trim();
-    const normalizeLower = (s) => normalizeText(s).toLowerCase();
-    const isVisible = (el) => {
-      if (!el || !el.isConnected) return false;
-      const rect = el.getBoundingClientRect();
-      if (!rect || rect.width <= 0 || rect.height <= 0) return false;
-      const cs = window.getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
-      let node = el;
-      while (node && node !== document.documentElement) {
-        if (node.hasAttribute && (node.hasAttribute('inert') || node.getAttribute('aria-hidden') === 'true')) return false;
-        node = node.parentElement;
-      }
-      return true;
-    };
-    const labelFor = (el) => normalizeText([
-      (el.getAttribute && el.getAttribute('aria-label')) || '',
-      (el.getAttribute && el.getAttribute('title')) || '',
-      el.textContent || ''
-    ].join(' '));
-    const centerOf = (el) => {
-      if (!el || !isVisible(el)) return null;
-      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      const rect = el.getBoundingClientRect();
-      if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-      return {
-        x: Math.round(rect.left + rect.width / 2),
-        y: Math.round(rect.top + rect.height / 2),
-        label: labelFor(el)
-      };
-    };
-    const clickableFor = (el) => {
-      if (!el) return null;
-      return el.closest([
-        'button',
-        '[role="button"]',
-        '[role="menuitem"]',
-        '[role="option"]',
-        '[role="radio"]',
-        '[tabindex]:not([tabindex="-1"])',
-        '[jsaction]',
-        '.mat-mdc-menu-item',
-        '.mat-mdc-option'
-      ].join(',')) || el;
-    };
-    const findVisibleTextCenter = (pattern, opts = {}) => {
-      const exclude = opts.exclude || null;
-      const elements = Array.from(document.querySelectorAll([
-        'button',
-        '[role="button"]',
-        '[role="menuitem"]',
-        '[role="option"]',
-        '[role="radio"]',
-        '[aria-label]',
-        '[jsaction]',
-        '[tabindex]:not([tabindex="-1"])',
-        '.mat-mdc-menu-item',
-        '.mat-mdc-option',
-        'span',
-        'div'
-      ].join(',')));
-      const seen = new Set();
-      const matches = [];
-      for (const el of elements) {
-        if (!(el instanceof HTMLElement) || !isVisible(el)) continue;
-        const ownLabel = labelFor(el);
-        if (!ownLabel || ownLabel.length > 140) continue;
-        if (!pattern.test(ownLabel)) continue;
-        if (exclude && exclude.test(ownLabel)) continue;
-        const clickable = clickableFor(el);
-        if (!(clickable instanceof HTMLElement) || !isVisible(clickable) || seen.has(clickable)) continue;
-        seen.add(clickable);
-        const clickLabel = labelFor(clickable) || ownLabel;
-        if (!clickLabel || clickLabel.length > 180) continue;
-        if (exclude && exclude.test(clickLabel)) continue;
-        const rect = clickable.getBoundingClientRect();
-        matches.push({
-          el: clickable,
-          label: clickLabel,
-          ownLength: ownLabel.length,
-          clickLength: clickLabel.length,
-          area: rect.width * rect.height
-        });
-      }
-      matches.sort((a, b) => {
-        if (a.clickLength !== b.clickLength) return a.clickLength - b.clickLength;
-        if (a.ownLength !== b.ownLength) return a.ownLength - b.ownLength;
-        return b.area - a.area;
-      });
-      return matches.length > 0 ? centerOf(matches[0].el) : null;
-    };
-    ${body}
-  })()`;
-}
-
-async function dbgGeminiGetModeLabel(tabId) {
-  return dbgEval(tabId, buildGeminiEval(`
-    const candidates = Array.from(document.querySelectorAll([
-      'button[aria-label*="mode picker" i]',
-      '[role="button"][aria-label*="mode picker" i]',
-      'button[aria-label*="currently" i]',
-      '[role="button"][aria-label*="currently" i]'
-    ].join(','))).filter(isVisible);
-    for (const candidate of candidates) {
-      const label = labelFor(candidate);
-      const lower = normalizeLower(label);
-      if (!lower || lower.includes('upload') || lower.includes('tool') || lower.includes('temporary')) continue;
-      if (lower.includes('mode picker') || lower.includes('currently')) return label;
-    }
-    return '';
-  `));
-}
-
-async function dbgGeminiFindModePicker(tabId, { timeout = 3500 } = {}) {
-  const expr = buildGeminiEval(`
-    const candidates = Array.from(document.querySelectorAll([
-      'button[aria-label*="mode picker" i]',
-      '[role="button"][aria-label*="mode picker" i]',
-      'button[aria-label*="currently" i]',
-      '[role="button"][aria-label*="currently" i]'
-    ].join(','))).filter(isVisible);
-    for (const candidate of candidates) {
-      const label = labelFor(candidate);
-      const lower = normalizeLower(label);
-      if (!lower || lower.includes('upload') || lower.includes('tool') || lower.includes('temporary')) continue;
-      if (!lower.includes('mode picker') && !lower.includes('currently')) continue;
-      return centerOf(candidate);
-    }
-    return null;
-  `);
-  return dbgWaitFor(tabId, expr, { timeout, interval: 120 });
-}
-
-async function dbgGeminiFindTextCenter(tabId, patternSource, { timeout = 3000, excludeSource = '' } = {}) {
-  const expr = buildGeminiEval(`
-    const pattern = new RegExp(${JSON.stringify(patternSource)}, 'i');
-    const exclude = ${excludeSource ? `new RegExp(${JSON.stringify(excludeSource)}, 'i')` : 'null'};
-    return findVisibleTextCenter(pattern, { exclude });
-  `);
-  return dbgWaitFor(tabId, expr, { timeout, interval: 120 });
-}
-
-async function dbgGeminiClickModePicker(tabId) {
-  const trigger = await dbgGeminiFindModePicker(tabId);
-  if (!trigger) {
-    throw new Error('Gemini mode picker not found');
-  }
-  await dbgTrustedClickXY(tabId, trigger.x, trigger.y);
-  await delay(250);
-}
-
-async function dbgGeminiSelectProFamily(tabId) {
-  const current = String(await dbgGeminiGetModeLabel(tabId) || '');
-  if (/\bpro\b/i.test(current)) {
-    return { ok: true, alreadyActive: true };
-  }
-
-  await dbgGeminiClickModePicker(tabId);
-  const proOption = await dbgGeminiFindTextCenter(tabId, '\\b(?:\\d+(?:\\.\\d+)?\\s*)?pro\\b', {
-    timeout: 2600,
-    excludeSource: 'deep\\s*think|extended|thinking\\s+level|currently|upload|tools?'
-  });
-  if (!proOption) {
-    await dbgSendEscape(tabId);
-    throw new Error('Gemini Pro option not found');
-  }
-
-  await dbgTrustedClickXY(tabId, proOption.x, proOption.y);
-  await delay(250);
-  const activated = await dbgWaitFor(
-    tabId,
-    buildGeminiEval(`
-      const modeButton = Array.from(document.querySelectorAll([
-        'button[aria-label*="mode picker" i]',
-        '[role="button"][aria-label*="mode picker" i]',
-        'button[aria-label*="currently" i]',
-        '[role="button"][aria-label*="currently" i]'
-      ].join(','))).find(isVisible);
-      return /\\bpro\\b/i.test(labelFor(modeButton || document.body));
-    `),
-    { timeout: 1400, interval: 120 }
-  );
-  return { ok: !!activated };
-}
-
-async function dbgGeminiSelectThinkingLevel(tabId, level) {
-  const escapedLevel = String(level || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const targetPattern = level === 'Deep Think' ? '\\bdeep\\s*think\\b' : `\\b${escapedLevel}\\b`;
-  const current = String(await dbgGeminiGetModeLabel(tabId) || '');
-  if (level === 'Deep Think' && /\bdeep\s*think\b/i.test(current)) {
-    return { ok: true, alreadyActive: true };
-  }
-  if (level === 'Standard' && /\bpro\b/i.test(current) && !/\b(deep\s*think|extended)\b/i.test(current)) {
-    return { ok: true, alreadyActive: true };
-  }
-
-  await dbgGeminiClickModePicker(tabId);
-  const thinkingLevel = await dbgGeminiFindTextCenter(tabId, '\\bthinking\\s+level\\b', {
-    timeout: 2600
-  });
-  if (!thinkingLevel) {
-    await dbgSendEscape(tabId);
-    throw new Error('Gemini thinking level submenu not found');
-  }
-
-  await dbgTrustedClickXY(tabId, thinkingLevel.x, thinkingLevel.y);
-  await delay(250);
-
-  const option = await dbgGeminiFindTextCenter(tabId, targetPattern, {
-    timeout: 2600,
-    excludeSource: level === 'Standard' ? 'extended|deep\\s*think' : ''
-  });
-  if (!option) {
-    await dbgSendEscape(tabId);
-    throw new Error(`Gemini ${level} thinking option not found`);
-  }
-
-  await dbgTrustedClickXY(tabId, option.x, option.y);
-  await delay(350);
-  return { ok: true };
-}
-
-async function dbgGeminiWaitForMode(tabId, mode) {
-  const expression =
-    mode === 'deepThink'
-      ? `
-        const modeButton = Array.from(document.querySelectorAll([
-          'button[aria-label*="mode picker" i]',
-          '[role="button"][aria-label*="mode picker" i]',
-          'button[aria-label*="currently" i]',
-          '[role="button"][aria-label*="currently" i]'
-        ].join(','))).find(isVisible);
-        return /\\bdeep\\s*think\\b/i.test(labelFor(modeButton || document.body));
-      `
-      : `
-        const modeButton = Array.from(document.querySelectorAll([
-          'button[aria-label*="mode picker" i]',
-          '[role="button"][aria-label*="mode picker" i]',
-          'button[aria-label*="currently" i]',
-          '[role="button"][aria-label*="currently" i]'
-        ].join(','))).find(isVisible);
-        const label = labelFor(modeButton || document.body);
-        return /\\bpro\\b/i.test(label) && !/\\b(deep\\s*think|extended)\\b/i.test(label);
-      `;
-  return dbgWaitFor(tabId, buildGeminiEval(expression), { timeout: 2500, interval: 140 });
-}
-
-async function dbgGeminiEnableDeepResearchTool(tabId) {
-  const alreadyActive = await dbgEval(tabId, buildGeminiEval(`
-    const active = Array.from(document.querySelectorAll('button, [role="button"], [aria-label], .toolbox-chip')).find((el) => {
-      if (!(el instanceof HTMLElement) || !isVisible(el)) return false;
-      const label = normalizeLower(labelFor(el));
-      return label.includes('deep research') && (label.includes('deselect') || label.includes('selected'));
-    });
-    return !!active;
-  `));
-  if (alreadyActive) return { ok: true, alreadyActive: true };
-
-  const toolsButton = await dbgGeminiFindTextCenter(tabId, '\\b(upload\\s*&\\s*tools|tools?)\\b', {
-    timeout: 3500,
-    excludeSource: 'settings|developer|translation'
-  });
-  if (!toolsButton) {
-    throw new Error('Gemini Upload & tools button not found');
-  }
-
-  await dbgTrustedClickXY(tabId, toolsButton.x, toolsButton.y);
-  await delay(300);
-
-  const deepResearch = await dbgGeminiFindTextCenter(tabId, '\\bdeep\\s*research\\b', {
-    timeout: 3500
-  });
-  if (!deepResearch) {
-    await dbgSendEscape(tabId);
-    throw new Error('Gemini Deep Research tool not found');
-  }
-
-  await dbgTrustedClickXY(tabId, deepResearch.x, deepResearch.y);
-  await delay(400);
-  return { ok: true };
-}
-
-async function preconfigureGeminiViaCDP(tabId, { research = false } = {}) {
-  console.log(`[CDP][Gemini] Starting ${research ? 'Deep Research + Pro' : 'Pro Deep Think'} preconfiguration...`);
-  await dbgAttach(tabId);
-  try {
-    await dbgSend(tabId, 'Runtime.enable');
-    await dbgSend(tabId, 'DOM.enable');
-
-    await dbgWaitFor(
-      tabId,
-      buildGeminiEval(`
-        const editor = document.querySelector('[contenteditable], textarea, [role="textbox"]');
-        const mode = Array.from(document.querySelectorAll('button[aria-label*="mode picker" i], [role="button"][aria-label*="mode picker" i], button[aria-label*="currently" i], [role="button"][aria-label*="currently" i]')).find(isVisible);
-        return !!editor && !!mode;
-      `),
-      { timeout: 8000, interval: 160 }
-    );
-
-    await dbgGeminiSelectProFamily(tabId);
-    if (research) {
-      await dbgGeminiSelectThinkingLevel(tabId, 'Standard');
-      await dbgGeminiEnableDeepResearchTool(tabId);
-      const confirmed = await dbgGeminiWaitForMode(tabId, 'pro');
-      return { ok: true, modelConfirmed: !!confirmed, researchActivated: true };
-    }
-
-    await dbgGeminiSelectThinkingLevel(tabId, 'Deep Think');
-    const confirmed = await dbgGeminiWaitForMode(tabId, 'deepThink');
-    if (!confirmed) {
-      throw new Error('Gemini Pro Deep Think selection could not be confirmed');
-    }
-    return { ok: true, modelConfirmed: true };
-  } finally {
-    try { await dbgDetach(tabId); } catch {}
-  }
-}
-
 function generateSessionId() {
   return `burst-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -845,11 +531,38 @@ function getProviderUrl(providerKey, opts = {}) {
   const p = PROVIDERS[providerKey];
   if (!p) throw new Error(`Unknown provider: ${providerKey}`);
   if (providerKey === 'CHATGPT') {
-    if (opts.research) return p.urls.research;
     if (opts.incognito) return p.urls.incognito;
     return p.urls.base;
   }
   return p.urls.base;
+}
+
+// Remember the first conversation reached after opening a new chat. A tab ID
+// stays the same when someone uses the provider sidebar to switch threads.
+function conversationRoute(provider, rawUrl) {
+  if (!rawUrl || !URL.canParse(rawUrl)) return null;
+  const url = new URL(rawUrl);
+  const path = url.pathname.replace(/\/$/, '');
+  switch (provider) {
+    case 'CHATGPT':
+      if (!['chatgpt.com', 'chat.openai.com'].includes(url.hostname) || !/\/c\/[\w-]+$/.test(path)) return null;
+      break;
+    case 'CLAUDE':
+      if (url.hostname !== 'claude.ai' || !/^\/chat\/[\w-]+$/.test(path)) return null;
+      break;
+    case 'GEMINI':
+      if (url.hostname !== 'gemini.google.com' || !/^\/(?:u\/\d+\/)?app\/[\w-]+$/.test(path)) return null;
+      break;
+    case 'GROK':
+      if (['x.com', 'www.x.com'].includes(url.hostname) && path === '/i/grok' && url.searchParams.get('conversation')) {
+        return { origin: url.origin, path, conversation: url.searchParams.get('conversation') };
+      }
+      if (!['grok.com', 'grok.x.ai'].includes(url.hostname) || !/^\/(?:c|chat)\/[\w-]+$/.test(path)) return null;
+      break;
+    default:
+      return null;
+  }
+  return { origin: url.origin, path };
 }
 
 // ============================================================================
@@ -872,11 +585,21 @@ async function saveState(next) {
   await chrome.storage.local.set(next);
 }
 
+// All session/tab mutations go through one queue.  A burst injects providers
+// concurrently, and tab lifecycle events can arrive while it is running; a
+// plain read-modify-write would let the last writer erase another provider's
+// timestamp or mapping.
+let stateUpdateQueue = Promise.resolve();
+
 async function updateState(updater) {
-  const state = await loadState();
-  const next = await updater(state);
-  await saveState(next);
-  return next;
+  const operation = stateUpdateQueue.then(async () => {
+    const state = await loadState();
+    const next = await updater(state);
+    await saveState(next);
+    return next;
+  });
+  stateUpdateQueue = operation.catch(() => undefined);
+  return operation;
 }
 
 // ============================================================================
@@ -1011,7 +734,7 @@ function trackWindowSession(sessionId, windowId) {
  * Ensure a provider tab exists for a session. Creates and groups it if missing.
  * Returns { tab, created, groupId }
  */
-async function ensureProviderTab(sessionId, providerKey, options, title, activate = false) {
+async function ensureProviderTab(sessionId, providerKey, options, title, windowId, activate = false) {
   const { sessions, tabIndex } = await loadState();
   const sess = sessions[sessionId];
   if (!sess) {
@@ -1030,7 +753,7 @@ async function ensureProviderTab(sessionId, providerKey, options, title, activat
 
   // Create a new provider tab
   const url = getProviderUrl(providerKey, options || {});
-  const tab = await chrome.tabs.create({ url, active: !!activate });
+  const tab = await chrome.tabs.create({ url, windowId, active: !!activate });
 
   // Group the tab
   const groupColor = PROVIDERS[providerKey]?.color || DEFAULT_COLOR;
@@ -1089,32 +812,39 @@ async function ensureProviderTab(sessionId, providerKey, options, title, activat
 }
 
 function isStructuredResponse(res) {
-  return res && typeof res === 'object' && Object.prototype.hasOwnProperty.call(res, 'ok');
+  return (
+    res &&
+    typeof res === 'object' &&
+    Object.prototype.hasOwnProperty.call(res, 'ok') &&
+    typeof res.ok === 'boolean'
+  );
 }
 
-function normalizeGrokError({ code, state, message, error, details }, fallbackMessage) {
+function normalizeGrokError({ code, state, message, error, details, uncertain }, fallbackMessage) {
+  const normalizedCode = code || 'GROK_NOT_READY';
+  const normalizedState = state || 'unknown';
+  const actionableMessage =
+    normalizedCode === 'GROK_LOGIN_REQUIRED' || normalizedState === 'login-required'
+      ? 'Grok requires an authenticated session; sign in to Grok and retry.'
+      : normalizedCode === 'GROK_CLOUDFLARE_BLOCK' || normalizedState === 'cloudflare-block'
+        ? 'Grok is blocked by Cloudflare Turnstile; complete verification in Grok, then retry.'
+        : null;
+
   return {
     ok: false,
-    code: code || 'GROK_NOT_READY',
-    state: state || 'unknown',
-    message: message || error || fallbackMessage || 'Grok automation reported an unknown error',
-    details: details ?? null
+    code: normalizedCode,
+    state: normalizedState,
+    message: actionableMessage || message || error || fallbackMessage || 'Grok automation reported an unknown error',
+    details: details ?? null,
+    uncertain: uncertain ?? ![
+      'GROK_LOGIN_REQUIRED',
+      'GROK_CLOUDFLARE_BLOCK',
+      'GROK_NOT_READY',
+      'GROK_PRIVACY_NOT_CONFIRMED',
+      'GROK_RESEARCH_NOT_CONFIRMED',
+      'GROK_PROMPT_REQUIRED'
+    ].includes(normalizedCode)
   };
-}
-
-async function waitForTabStatusComplete(tabId, timeoutMs = 15000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      if (!tab) return false;
-      if (tab.status === 'complete') return true;
-    } catch (error) {
-      return false;
-    }
-    await delay(200);
-  }
-  return false;
 }
 
 async function waitForContentRouter(tabId, timeoutMs = 8000) {
@@ -1136,205 +866,16 @@ async function waitForContentRouter(tabId, timeoutMs = 8000) {
   return false;
 }
 
-async function probeGrokState(tabId) {
-  try {
-    const [result] = await chrome.scripting.executeScript({
-      target: { tabId },
-      world: 'MAIN',
-      func: () => {
-        try {
-          const inspector = window.llmBurst?.inspectGrokState;
-          if (typeof inspector === 'function') {
-            return inspector();
-          }
-        } catch (error) {
-          return { state: 'error', message: error?.message || String(error) };
-        }
-        return null;
-      }
-    });
-    return result?.result ?? null;
-  } catch (error) {
-    return { state: 'error', message: error?.message || String(error) };
-  }
-}
-
-async function reloadAndProbeGrok(tabId, { reason = 'unknown', timeoutMs = 12000 } = {}) {
-  try {
-    await chrome.tabs.reload(tabId, { bypassCache: true });
-  } catch (error) {
-    console.warn('[grok] reload failed:', error);
-  }
-
-  const loaded = await waitForTabStatusComplete(tabId, timeoutMs);
-  if (!loaded) {
-    return { state: 'hydration-timeout', message: 'Tab did not finish loading', reason };
-  }
-
-  const routerReady = await waitForContentRouter(tabId, timeoutMs);
-  if (!routerReady) {
-    return { state: 'hydration-timeout', message: 'Content router did not respond', reason };
-  }
-
-  const snapshot = await probeGrokState(tabId);
-  if (!snapshot) {
-    return { state: 'unknown', message: 'inspectGrokState unavailable', reason };
-  }
-
-  return {
-    state: snapshot.state || 'unknown',
-    message: snapshot.message || null,
-    details: snapshot,
-    reason
-  };
-}
-
-async function recoverGrokViaCDP(tabId, { timeoutMs = 12000 } = {}) {
-  let attached = false;
-  try {
-    try {
-      await dbgAttach(tabId);
-      attached = true;
-    } catch (error) {
-      if (error && /already attached/i.test(error.message || '')) {
-        attached = true;
-      } else {
-        return { state: 'cdp-attach-failed', message: error?.message || String(error) };
-      }
-    }
-
-    try { await dbgSend(tabId, 'Page.enable'); } catch {}
-    try { await dbgSend(tabId, 'Runtime.enable'); } catch {}
-    try { await dbgSend(tabId, 'Page.reload', { ignoreCache: true }); } catch {}
-
-    const start = Date.now();
-    let lastSnapshot = null;
-
-    while (Date.now() - start < timeoutMs) {
-      try {
-        const snapshot = await dbgEval(tabId, `(() => {
-          const inspector = window.llmBurst?.inspectGrokState;
-          if (typeof inspector === 'function') {
-            try { return inspector(); } catch (err) { return { state: 'error', message: err?.message || String(err) }; }
-          }
-
-          const composer = document.querySelector('textarea[aria-label="Ask Grok anything"], [contenteditable="true"][aria-label="Ask Grok anything"]');
-          if (composer) return { state: 'ready' };
-
-          if (document.querySelector('[data-cf-challenge], iframe[src*="challenges.cloudflare.com"]')) {
-            return { state: 'cloudflare-block' };
-          }
-
-          const hasSignIn = Array.from(document.querySelectorAll('a, button, [role="button"]'))
-            .some(el => /sign in/i.test((el.textContent || '').trim()));
-          if (hasSignIn) return { state: 'login-required' };
-
-          return { state: document.readyState === 'complete' ? 'unknown' : 'hydration-pending' };
-        })();`);
-
-        if (snapshot) {
-          lastSnapshot = snapshot;
-          if (snapshot.state === 'ready') {
-            return { ok: true, state: 'ready', details: snapshot };
-          }
-          if (snapshot.state === 'login-required') {
-            return { ok: false, state: 'login-required', details: snapshot };
-          }
-          if (snapshot.state === 'cloudflare-block') {
-            await delay(600);
-            continue;
-          }
-        }
-      } catch (error) {
-        lastSnapshot = { state: 'error', message: error?.message || String(error) };
-      }
-
-      await delay(400);
-    }
-
-    return { ok: false, state: 'timeout', details: lastSnapshot };
-  } catch (error) {
-    return { ok: false, state: 'error', message: error?.message || String(error) };
-  } finally {
-    if (attached) {
-      try { await dbgDetach(tabId); } catch {}
-    }
-  }
-}
-
-async function handleGrokInjectionFailure(tabId, response, { attempt, maxAttempts }) {
-  const state = response.state || 'unknown';
-  const code = response.code || 'GROK_NOT_READY';
-
-  if (code === 'GROK_LOGIN_REQUIRED' || state === 'login-required') {
-    return normalizeGrokError(response, 'Grok requires an authenticated session.');
-  }
-
-  if (code !== 'GROK_NOT_READY' && state !== 'cloudflare-block' && state !== 'hydration-pending' && state !== 'unknown') {
-    return normalizeGrokError(response);
-  }
-
-  const reloadProbe = await reloadAndProbeGrok(tabId, { reason: state });
-
-  if (reloadProbe?.state === 'ready') {
-    return 'retry';
-  }
-
-  if (reloadProbe?.state === 'login-required') {
-    return normalizeGrokError(
-      { code: 'GROK_LOGIN_REQUIRED', state: 'login-required', message: 'Sign-in required before using Grok.', details: reloadProbe },
-      'Sign-in required before using Grok.'
-    );
-  }
-
-  if (reloadProbe?.state === 'cloudflare-block') {
-    const cdpProbe = await recoverGrokViaCDP(tabId, { timeoutMs: 15000 });
-    if (cdpProbe?.state === 'ready' || cdpProbe?.ok) {
-      return 'retry';
-    }
-
-    return normalizeGrokError(
-      { code: 'GROK_CLOUDFLARE_BLOCK', state: 'cloudflare-block', message: 'Grok is blocked by Cloudflare Turnstile; manual verification likely required.', details: cdpProbe || reloadProbe },
-      'Grok is blocked by Cloudflare Turnstile; manual verification likely required.'
-    );
-  }
-
-  if (attempt < maxAttempts) {
-    return 'retry';
-  }
-
-  return normalizeGrokError(
-    { code: 'GROK_NOT_READY', state: reloadProbe?.state || state, message: reloadProbe?.message || response.message, details: reloadProbe },
-    'Grok UI was not ready after recovery attempts.'
-  );
-}
-
 /**
  * Send an injection request to a content script in a specific tab.
  * Payload: { mode: 'submit'|'followup', prompt: string, options?: { research?: boolean, incognito?: boolean } }
  */
-async function injectIntoTab(tabId, providerKey, payload, timeoutMs = 15000) {
-  const maxAttempts = providerKey === 'GROK' ? 3 : 2;
-  let injectPayload = payload;
-
-  if (providerKey === 'GEMINI' && payload?.mode !== 'followup') {
-    try {
-      const preflight = await preconfigureGeminiViaCDP(tabId, {
-        research: !!payload?.options?.research
-      });
-      if (preflight?.ok && payload?.options?.research) {
-        injectPayload = {
-          ...payload,
-          options: {
-            ...(payload.options || {}),
-            geminiPreconfiguredResearch: true
-          }
-        };
-      }
-    } catch (error) {
-      console.warn('[CDP][Gemini] Preconfiguration failed; falling back to content script:', error?.message || error);
-    }
-  }
+async function injectIntoTab(tabId, providerKey, payload) {
+  const injectPayload = payload;
+  // Gemini may still be preparing its plan a minute after a research prompt arrives.
+  const timeoutMs = providerKey === 'GEMINI' && payload.mode === 'submit' && payload.options?.research
+    ? GEMINI_RESEARCH_INJECTION_TIMEOUT_MS
+    : DEFAULT_INJECTION_TIMEOUT_MS;
 
   const payloadForLog =
     injectPayload && typeof injectPayload === 'object'
@@ -1352,99 +893,251 @@ async function injectIntoTab(tabId, providerKey, payload, timeoutMs = 15000) {
         }
       : undefined;
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      console.debug('[llm-burst][injectIntoTab]', {
-        stage: 'sendMessage',
-        provider: providerKey,
-        tabId,
-        attempt,
-        payload: payloadForLog,
-      });
-      const res = await withTimeout(
-        chrome.tabs.sendMessage(tabId, {
-          type: 'llmburst-inject',
-          provider: providerKey,
-          ...injectPayload
-        }),
-        timeoutMs,
-        'Injection timed out'
-      );
-
-      console.debug('[llm-burst][injectIntoTab]', {
-        stage: 'response',
-        provider: providerKey,
-        tabId,
-        attempt,
-        response:
-          res && typeof res === 'object'
-            ? {
-                ok: !!res.ok,
-                code: res.code,
-                state: res.state,
-                error: res.error,
-                warningsCount: Array.isArray(res.warnings) ? res.warnings.length : undefined,
-              }
-            : typeof res === 'string'
-              ? `[redacted-string:${res.length} chars]`
-              : res,
-      });
-
-      const normalized = isStructuredResponse(res)
-        ? res
-        : { ok: true, result: res ?? null };
-
-      if (normalized.ok) {
-        return normalized;
-      }
-
-      if (providerKey === 'GROK') {
-        const outcome = await handleGrokInjectionFailure(tabId, normalized, { attempt, maxAttempts });
-        if (outcome === 'retry') {
-          continue;
-        }
-        if (outcome && typeof outcome === 'object') {
-          return outcome;
-        }
-      }
-
-      const errMsg = normalized.error || normalized.message || 'Unknown content response error';
-      return { ok: false, error: errMsg };
-    } catch (error) {
-      const msg = String(error?.message || error);
-      if (msg.includes('Could not establish connection') && attempt < maxAttempts) {
-        await delay(500);
-        continue;
-      }
-      if (providerKey === 'GROK') {
-        return {
-          ok: false,
-          code: 'GROK_INJECT_ERROR',
-          state: 'unknown',
-          message: msg
-        };
-      }
-      return { ok: false, error: msg };
+  try {
+    // A newly-created tab can report as complete before the content script
+    // has finished registering its router.  Wait for that router before the
+    // only dispatch attempt so a normal send does not lose its request to a
+    // transient "receiving end does not exist" error.  Once sendMessage has
+    // started, a timeout/disconnect is intentionally terminal: replaying it
+    // could duplicate a prompt that the provider already accepted.
+    const routerReady = await waitForContentRouter(tabId, Math.min(timeoutMs, 8000));
+    if (!routerReady) {
+      return { ok: false, error: 'Content router did not become ready' };
     }
-  }
 
-  if (providerKey === 'GROK') {
+    console.debug('[llm-burst][injectIntoTab]', {
+      stage: 'sendMessage',
+      provider: providerKey,
+      tabId,
+      attempt: 1,
+      payload: payloadForLog,
+    });
+    const res = await withTimeout(
+      chrome.tabs.sendMessage(tabId, {
+        type: 'llmburst-inject',
+        provider: providerKey,
+        ...injectPayload
+      }),
+      timeoutMs,
+      'Injection timed out'
+    );
+
+    console.debug('[llm-burst][injectIntoTab]', {
+      stage: 'response',
+      provider: providerKey,
+      tabId,
+      attempt: 1,
+      response:
+        res && typeof res === 'object'
+          ? {
+              ok: !!res.ok,
+              code: res.code,
+              state: res.state,
+              error: res.error,
+              warningsCount: Array.isArray(res.warnings) ? res.warnings.length : undefined,
+            }
+          : typeof res === 'string'
+            ? `[redacted-string:${res.length} chars]`
+            : res,
+    });
+
+    const normalized = isStructuredResponse(res)
+      ? res
+      : {
+          ok: false,
+          uncertain: true,
+          error: UNCONFIRMED_DELIVERY_MESSAGE
+        };
+
+    if (normalized.ok) {
+      return normalized;
+    }
+
+    if (providerKey === 'GROK') {
+      return normalizeGrokError(normalized);
+    }
+
+    const errMsg = normalized.error || normalized.message || 'Unknown content response error';
     return {
       ok: false,
-      code: 'GROK_INJECT_TIMEOUT',
-      state: 'unknown',
-      message: 'Injection failed after retries'
+      uncertain: normalized.uncertain === true,
+      error: errMsg,
+      ...(normalized.details ? { details: normalized.details } : {})
     };
+  } catch (error) {
+    const msg = String(error?.message || error);
+    if (providerKey === 'GROK') {
+      return {
+        ok: false,
+        code: 'GROK_INJECT_ERROR',
+        state: 'unknown',
+        message: UNCONFIRMED_DELIVERY_MESSAGE,
+        uncertain: true,
+        details: { error: msg }
+      };
+    }
+    return { ok: false, uncertain: true, error: UNCONFIRMED_DELIVERY_MESSAGE, details: { error: msg } };
+  }
+}
+
+function dispatchResultSummary(results, providers) {
+  const orderedProviders = providers.filter((provider) => Object.prototype.hasOwnProperty.call(results, provider));
+  const injected = orderedProviders.filter((provider) => results[provider]?.ok);
+  const failed = orderedProviders.filter((provider) => !results[provider]?.ok);
+  const uncertain = failed.filter((provider) => results[provider]?.uncertain);
+  const failureDetails = failed.map((provider) => {
+    const result = results[provider] || {};
+    if (result.uncertain) {
+      return `${provider}: ${UNCONFIRMED_DELIVERY_MESSAGE}`;
+    }
+    const message = result.error || result.message || 'Unknown provider error';
+    return `${provider}: ${message}`;
+  });
+  const failureCount = failed.length;
+  const successCount = injected.length;
+  const totalCount = orderedProviders.length;
+  const partial = successCount > 0 && failureCount > 0;
+  const notice = results.GEMINI?.ok && results.GEMINI.researchState === 'awaiting-confirmation'
+    ? 'Gemini received the research prompt. Check the plan in Gemini and click Start research if prompted.'
+    : null;
+
+  let error = null;
+  if (failureCount > 0) {
+    const prefix = partial ? `Sent to ${successCount} of ${totalCount} providers; ` : '';
+    error = uncertain.length > 0
+      ? `${prefix}${failureDetails.join('; ')}`
+      : partial
+        ? `${prefix}${failureDetails.join('; ')}`
+        : `Failed to send to ${failureDetails.join('; ')}`;
   }
 
-  return { ok: false, error: 'Injection failed after retries' };
+  return {
+    // `ok` means every requested provider accepted the prompt.  A partial
+    // result is intentionally not successful: callers must surface it rather
+    // than silently claiming that the burst completed.
+    ok: totalCount > 0 && failureCount === 0,
+    partial,
+    injected,
+    failed,
+    uncertain,
+    successCount,
+    failureCount,
+    uncertainCount: uncertain.length,
+    totalCount,
+    error: error && notice ? `${error} ${notice}` : error,
+    notice,
+  };
+}
+
+function generateDispatchId() {
+  return `dispatch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+let dispatchStatusQueue = Promise.resolve();
+
+function enqueueDispatchStatus(operation) {
+  const queued = dispatchStatusQueue.then(operation);
+  dispatchStatusQueue = queued.catch(() => undefined);
+  return queued;
+}
+
+async function beginDispatchStatus(operation, sessionId = null) {
+  const status = {
+    dispatchId: generateDispatchId(),
+    operation,
+    sessionId,
+    timestamp: Date.now(),
+    pending: true,
+    ok: false,
+    partial: false,
+    message: 'Sending…',
+    injected: [],
+    failed: [],
+    uncertain: [],
+    successCount: 0,
+    failureCount: 0,
+    uncertainCount: 0,
+    totalCount: 0,
+  };
+
+  return enqueueDispatchStatus(async () => {
+    try {
+      // Replace a stale final result before any tab work starts. The action
+      // popup may disappear as soon as the first provider tab activates, so the
+      // next popup must distinguish an in-flight send from an old result.
+      await chrome.storage.session.set({ [LAST_DISPATCH_STATUS_KEY]: status });
+    } catch (error) {
+      console.warn('[llm-burst] Could not persist pending dispatch status:', error?.message || String(error));
+    }
+    return status.dispatchId;
+  });
+}
+
+async function persistDispatchStatus(operation, result, { dispatchId = null, prompt = '' } = {}) {
+  return enqueueDispatchStatus(async () => {
+    let current = null;
+    try {
+      const data = await chrome.storage.session.get([LAST_DISPATCH_STATUS_KEY]);
+      current = data[LAST_DISPATCH_STATUS_KEY] || null;
+    } catch (error) {
+      console.warn('[llm-burst] Could not read pending dispatch status:', error?.message || String(error));
+    }
+
+    // A newer request owns the status slot. Do not let an older, slower
+    // provider completion overwrite that request's pending/final state.
+    if (dispatchId && current?.dispatchId && current.dispatchId !== dispatchId) {
+      return current;
+    }
+
+    if (result.ok && typeof prompt === 'string' && prompt) {
+      try {
+        const data = await chrome.storage.session.get(['draft']);
+        if (data.draft?.text === prompt) {
+          await chrome.storage.session.remove(['draft']);
+        }
+      } catch (error) {
+        console.warn('[llm-burst] Could not clear completed draft:', error?.message || String(error));
+      }
+    }
+
+    const message = result.ok ? result.notice || 'Sent successfully!' : result.error || 'Failed to send';
+    const status = {
+      dispatchId: dispatchId || current?.dispatchId || generateDispatchId(),
+      operation,
+      timestamp: Date.now(),
+      pending: false,
+      ok: !!result.ok,
+      partial: !!result.partial,
+      message,
+      injected: Array.isArray(result.injected) ? result.injected : [],
+      failed: Array.isArray(result.failed) ? result.failed : [],
+      uncertain: Array.isArray(result.uncertain) ? result.uncertain : [],
+      successCount: Number(result.successCount || 0),
+      failureCount: Number(result.failureCount || 0),
+      uncertainCount: Number(result.uncertainCount || 0),
+      totalCount: Number(result.totalCount || 0),
+      sessionId: result.sessionId || null,
+    };
+
+    try {
+      // Session storage keeps the status available when Chrome closes the action
+      // popup as soon as the first provider tab becomes active, without retaining
+      // the prompt or any provider page content.
+      await chrome.storage.session.set({ [LAST_DISPATCH_STATUS_KEY]: status });
+    } catch (error) {
+      console.warn('[llm-burst] Could not persist dispatch status:', error?.message || String(error));
+    }
+    return status;
+  });
 }
 
 /**
  * Start a new session: open tabs for providers, group them, and inject the prompt.
  */
-async function handleNewSession(sessionId, title, providers, prompt, options) {
-  const normalizedProviders = (providers || []).filter((p) => PROVIDER_KEYS.includes(p));
+async function handleNewSession(sessionId, title, providers, prompt, options, sourceWindowId) {
+  // Treat duplicate picker/API entries as one destination.  A burst is a
+  // user request, not permission to submit the same prompt twice to one tab.
+  const normalizedProviders = [...new Set((providers || []).filter((p) => PROVIDER_KEYS.includes(p)))];
   if (normalizedProviders.length === 0) {
     throw new Error('No valid providers specified');
   }
@@ -1469,24 +1162,35 @@ async function handleNewSession(sessionId, title, providers, prompt, options) {
     return state;
   });
 
-  // Open provider tabs (first one active)
+  // Choose a normal browser window once. Opening the first tab or switching
+  // windows during a burst must not scatter subsequent providers.
+  const source = sourceWindowId === undefined ? null : await chrome.windows.get(sourceWindowId);
+  const target = source?.type === 'normal' ? source : await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
   const openResults = {};
+  const injections = {};
   for (let i = 0; i < normalizedProviders.length; i++) {
     const provider = normalizedProviders[i];
-    const { tab, created, groupId } = await ensureProviderTab(
-      sessionId,
-      provider,
-      options,
-      finalTitle,
-      i === 0
-    );
-    openResults[provider] = { tabId: tab.id, windowId: tab.windowId, groupId: groupId || null, created };
+    try {
+      const { tab, created, groupId } = await ensureProviderTab(
+        sessionId,
+        provider,
+        options,
+        finalTitle,
+        target.id,
+        i === 0
+      );
+      openResults[provider] = { tabId: tab.id, windowId: tab.windowId, groupId: groupId || null, created };
+    } catch (error) {
+      // Keep the other providers moving.  Opening one provider can fail for a
+      // site-specific reason (blocked navigation, permissions, or a closed
+      // tab) and should be reported alongside successful injections.
+      injections[provider] = { ok: false, error: error?.message || String(error) };
+    }
   }
 
   // Inject prompt (submit) to each provider tab
-  const injections = {};
   await Promise.all(
-    normalizedProviders.map(async (provider) => {
+    normalizedProviders.filter((provider) => openResults[provider]).map(async (provider) => {
       const tabId = openResults[provider].tabId;
       const res = await injectIntoTab(tabId, provider, {
         mode: 'submit',
@@ -1494,20 +1198,30 @@ async function handleNewSession(sessionId, title, providers, prompt, options) {
         options: { research: !!options?.research, incognito: !!options?.incognito }
       });
       injections[provider] = res;
-      if (res.ok) {
-        await updateState(async (state) => {
-          const sess = state.sessions[sessionId];
-          if (sess && sess.tabs[provider]) {
-            sess.tabs[provider].lastInjectAt = Date.now();
-          }
-          sess.lastUsedAt = Date.now();
-          return state;
-        });
-      }
     })
   );
 
+  // Persist all successful timestamps in one read-modify-write.  Updating the
+  // same session concurrently from Promise.all can otherwise lose one
+  // provider's timestamp when two workers read the same prior state.
+  const successfulProviders = normalizedProviders.filter((provider) => injections[provider]?.ok);
+  if (successfulProviders.length > 0) {
+    await updateState(async (state) => {
+      const sess = state.sessions[sessionId];
+      if (!sess) return state;
+      const now = Date.now();
+      for (const provider of successfulProviders) {
+        if (sess.tabs[provider]) sess.tabs[provider].lastInjectAt = now;
+      }
+      sess.lastUsedAt = now;
+      return state;
+    });
+  }
+
+  const summary = dispatchResultSummary(injections, normalizedProviders);
+
   return {
+    ...summary,
     sessionId,
     title: finalTitle,
     tabs: openResults,
@@ -1525,27 +1239,43 @@ async function handleFollowUp(sessionId, prompt) {
     throw new Error(`Session not found: ${sessionId}`);
   }
 
-  const providers = sess.providers || [];
+  const providers = [...new Set(sess.providers || [])];
   const results = {};
   for (const provider of providers) {
-    // Ensure tab exists (recreate if needed)
-    const ensured = await ensureProviderTab(sessionId, provider, sess.options, sess.title, false);
-    const tabId = ensured.tab.id;
-    const res = await injectIntoTab(tabId, provider, { mode: 'followup', prompt });
-    results[provider] = res;
-    if (res.ok) {
-      await updateState(async (state) => {
-        const s = state.sessions[sessionId];
-        if (s && s.tabs[provider]) {
-          s.tabs[provider].lastInjectAt = Date.now();
+    try {
+      const tabState = sess.tabs?.[provider];
+      if (!tabState) throw new Error('The original conversation tab was closed');
+      if (!tabState.lastInjectAt) {
+        if (sess.options?.incognito) {
+          throw new Error('Private follow-up skipped because the private session was not established');
         }
-        s.lastUsedAt = Date.now();
-        return state;
+        throw new Error('The first prompt was never confirmed in this tab');
+      }
+      const tabId = tabState.tabId;
+      await chrome.tabs.get(tabId);
+      const res = await injectIntoTab(tabId, provider, {
+        mode: 'followup',
+        prompt,
+        expectedThread: conversationRoute(provider, tabState.url),
+        options: { incognito: !!sess.options?.incognito }
       });
+      results[provider] = res;
+      if (res.ok) {
+        await updateState(async (state) => {
+          const s = state.sessions[sessionId];
+          if (s && s.tabs[provider]) {
+            s.tabs[provider].lastInjectAt = Date.now();
+          }
+          if (s) s.lastUsedAt = Date.now();
+          return state;
+        });
+      }
+    } catch (error) {
+      results[provider] = { ok: false, error: error?.message || String(error) };
     }
   }
 
-  return { sessionId, injected: Object.keys(results).filter((p) => results[p].ok), results };
+  return { ...dispatchResultSummary(results, providers), sessionId, results };
 }
 
 /**
@@ -1601,31 +1331,31 @@ async function deleteSession(sessionId, closeTabs = false) {
  * Prune sessions by removing entries for tabs that no longer exist.
  */
 async function pruneSessions() {
-  const state = await loadState();
   let pruned = 0;
 
-  for (const [sessionId, sess] of Object.entries(state.sessions)) {
-    const providers = Object.keys(sess.tabs || {});
-    for (const provider of providers) {
-      const info = sess.tabs[provider];
-      try {
-        await chrome.tabs.get(info.tabId);
-      } catch {
-        // Tab gone - remove mapping
-        delete sess.tabs[provider];
-        delete state.tabIndex[info.tabId];
+  await updateState(async (state) => {
+    for (const [sessionId, sess] of Object.entries(state.sessions)) {
+      const providers = Object.keys(sess.tabs || {});
+      for (const provider of providers) {
+        const info = sess.tabs[provider];
+        try {
+          await chrome.tabs.get(info.tabId);
+        } catch {
+          // Tab gone - remove mapping
+          delete sess.tabs[provider];
+          delete state.tabIndex[info.tabId];
+          pruned += 1;
+        }
+      }
+      // Remove empty sessions
+      if (Object.keys(sess.tabs || {}).length === 0) {
+        delete state.sessions[sessionId];
+        state.sessionOrder = state.sessionOrder.filter((id) => id !== sessionId);
         pruned += 1;
       }
     }
-    // Remove empty sessions
-    if (Object.keys(sess.tabs || {}).length === 0) {
-      delete state.sessions[sessionId];
-      state.sessionOrder = state.sessionOrder.filter((id) => id !== sessionId);
-      pruned += 1;
-    }
-  }
-
-  await saveState(state);
+    return state;
+  });
   return pruned;
 }
 
@@ -1801,10 +1531,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
           }
           const sessionId = generateSessionId();
+          const dispatchId = await beginDispatchStatus('start-new-session', sessionId);
           try {
-            const result = await handleNewSession(sessionId, title, providers, prompt, options);
-            sendResponse({ ok: true, ...result });
+            const result = await handleNewSession(sessionId, title, providers, prompt, options, sender.tab?.windowId);
+            await persistDispatchStatus('start-new-session', result, { dispatchId, prompt: String(prompt) });
+            sendResponse({ ...result });
           } catch (e) {
+            await persistDispatchStatus('start-new-session', {
+              ok: false,
+              error: e?.message || String(e),
+              sessionId,
+            }, { dispatchId, prompt: String(prompt) });
             sendResponse({ ok: false, error: e?.message || String(e) });
           }
           break;
@@ -1820,10 +1557,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({ ok: false, error: 'Prompt is required' });
             break;
           }
+          const dispatchId = await beginDispatchStatus('follow-up', sessionId);
           try {
             const result = await handleFollowUp(sessionId, prompt);
-            sendResponse({ ok: true, ...result });
+            await persistDispatchStatus('follow-up', result, { dispatchId, prompt: String(prompt) });
+            sendResponse({ ...result });
           } catch (e) {
+            await persistDispatchStatus('follow-up', {
+              ok: false,
+              error: e?.message || String(e),
+              sessionId,
+            }, { dispatchId, prompt: String(prompt) });
             sendResponse({ ok: false, error: e?.message || String(e) });
           }
           break;
@@ -2121,8 +1865,9 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       const idx = state.tabIndex[tabId];
       if (idx) {
         const sess = state.sessions[idx.sessionId];
-        if (sess && sess.tabs[idx.provider]) {
-          sess.tabs[idx.provider].url = changeInfo.url;
+        const saved = sess?.tabs?.[idx.provider];
+        if (saved && !conversationRoute(idx.provider, saved.url) && conversationRoute(idx.provider, changeInfo.url)) {
+          saved.url = changeInfo.url;
         }
       }
       return state;

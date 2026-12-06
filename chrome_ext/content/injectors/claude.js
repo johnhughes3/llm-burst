@@ -271,6 +271,10 @@
   };
 
   const EDITOR_PRIMARY_SELECTORS = [
+    '[data-testid="chat-input"][contenteditable="true"]',
+    '[data-testid="chat-input"][contenteditable="plaintext-only"]',
+    '[aria-label="Write your prompt to Claude"][contenteditable="true"]',
+    '[aria-label="Write your prompt to Claude"][contenteditable="plaintext-only"]',
     '[data-lexical-editor="true"][contenteditable="true"]',
     '[data-lexical-editor="true"][contenteditable="plaintext-only"]',
     '[data-lexical-editor][contenteditable="true"]',
@@ -432,13 +436,16 @@
   function isEditableCandidate(node) {
     if (!(node instanceof HTMLElement)) return false;
     if (!visible(node)) return false;
+    // A contenteditable nested in a button is a control child (for example,
+    // the files/connectors affordance), not Claude's message composer.
+    if (node.closest('button, [role="button"]')) return false;
     if (node instanceof HTMLTextAreaElement) {
       if (node.disabled) return false;
       if (node.hasAttribute('readonly')) return false;
       return true;
     }
     const editable = node.getAttribute('contenteditable');
-    if (editable && editable.toLowerCase() === 'false') return false;
+    if (!editable || editable.toLowerCase() === 'false') return false;
     if (node.getAttribute('aria-hidden') === 'true') return false;
     return true;
   }
@@ -587,11 +594,14 @@
     }
     await wait(20);
     try {
-      document.execCommand('selectAll', false);
+      const selection = document.getSelection?.();
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      selection?.removeAllRanges();
+      selection?.addRange(range);
     } catch {
-      /* ignore */
+      // The focused editor remains the fallback selection target below.
     }
-    await wait(10);
     let inserted;
     try {
       inserted = document.execCommand('insertText', false, String(text || ''));
@@ -612,9 +622,12 @@
         cancelable: true,
         clipboardData: data,
       });
-      const dispatched = element.dispatchEvent(event);
+      element.dispatchEvent(event);
       await wait(60);
-      return dispatched && editorTextMatches(element, text);
+      // ProseMirror normally prevents the paste event after handling it. The
+      // dispatch return value is therefore not a success signal; resulting
+      // editor text is the observable proof that its state accepted paste.
+      return editorTextMatches(element, text);
     } catch {
       return false;
     }
@@ -639,6 +652,20 @@
       return;
     }
 
+    // ProseMirror/React composers do not synchronize their internal state when
+    // a contenteditable's DOM is assigned directly. Prefer browser editing
+    // commands (which emit the input sequence the editor consumes) and handled
+    // paste before the DOM-writing fallback below.
+    const execOk = await tryExecCommandInsert(element, value);
+    if (execOk && editorTextMatches(element, value)) {
+      return;
+    }
+
+    const pasteOk = await tryClipboardPaste(element, value);
+    if (pasteOk && editorTextMatches(element, value)) {
+      return;
+    }
+
     try {
       setContentEditableText(element, value);
     } catch (error) {
@@ -649,26 +676,6 @@
 
     await wait(60);
     if (editorTextMatches(element, value)) {
-      return;
-    }
-
-    const execOk = await tryExecCommandInsert(element, value);
-    if (execOk && editorTextMatches(element, value)) {
-      try {
-        element.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
-      } catch {
-        /* ignore */
-      }
-      return;
-    }
-
-    const pasteOk = await tryClipboardPaste(element, value);
-    if (pasteOk && editorTextMatches(element, value)) {
-      try {
-        element.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
-      } catch {
-        /* ignore */
-      }
       return;
     }
 
@@ -684,6 +691,15 @@
       document.body ||
       document.documentElement;
     if (!(target instanceof HTMLElement)) return false;
+
+    // A keyboard fallback is only successful when there is observable evidence
+    // that the current prompt was submitted. In particular, the absence of a
+    // send control is not evidence that a key event was handled: dispatching a
+    // synthetic event to a page with no keyboard listener is otherwise
+    // indistinguishable from a successful send here.
+    const hadText = !!(editor && editor.isConnected && !editorTextMatches(editor, ''));
+    const initialCandidate = findSendButtonCandidate({ requireEnabled: false });
+    const initialDisabled = initialCandidate ? isDisabled(initialCandidate) : null;
 
     const combos = [
       { key: 'Enter', code: 'Enter', metaKey: true },
@@ -703,10 +719,20 @@
       }
       await wait(300);
       const candidate = findSendButtonCandidate({ requireEnabled: false });
-      if (!candidate || isDisabled(candidate)) {
+      if (hadText && editor && editorTextMatches(editor, '')) {
         return true;
       }
-      if (editor && editorTextMatches(editor, '')) {
+
+      // Some composers leave the text in place briefly but disable/remove the
+      // send control after accepting the shortcut. Treat that state change as
+      // success only when there was a usable control before the shortcut;
+      // never turn a missing/no-op control into a false positive.
+      if (
+        hadText &&
+        initialCandidate &&
+        initialDisabled === false &&
+        (!candidate || isDisabled(candidate))
+      ) {
         return true;
       }
     }
@@ -1135,40 +1161,67 @@
   function isIncognitoActive() {
     try {
       if (typeof window !== 'undefined') {
-        const href = String(window.location.href || '');
-        if (href.includes('/incognito') || href.includes('?incognito')) {
-          return true;
+        let pathname = '';
+        try {
+          pathname = new URL(String(window.location.href || '')).pathname
+            .replace(/\/+$/, '')
+            .toLowerCase();
+        } catch {
+          // Fall through to the visible UI indicators for unusual document URLs.
         }
+        // A dedicated /incognito route is an explicit mode boundary. A query
+        // parameter is not: the worker supplies it as a request, and Claude
+        // may restore a normal chat while leaving the URL untouched.
+        if (pathname === '/incognito' || pathname.endsWith('/incognito')) return true;
       }
+      return isIncognitoUiActive();
+    } catch {
+      return false;
+    }
+  }
 
-      const bodyIncognito = (document.body?.dataset?.incognito || '').toLowerCase();
-      if (bodyIncognito === 'active' || bodyIncognito === 'true') {
-        return true;
-      }
-
+  /**
+   * Follow-ups must only reuse a chat whose private state is visible in the
+   * current document. The URL is deliberately excluded: the worker adds an
+   * incognito query parameter for private requests, but that parameter alone
+   * does not prove that Claude honored the mode (or that the tab still shows
+   * the intended chat).
+   */
+  function isIncognitoUiActive() {
+    try {
       const indicatorSelectors = [
         '[data-testid="incognito-mode-indicator"]',
-        '[aria-label*="incognito" i][data-state="active"]',
-        'button[data-testid="incognito-mode-toggle"][aria-pressed="true"]',
-        'button[aria-label*="incognito" i][aria-pressed="true"]',
-        '[data-testid*="incognito"][data-state="active"]',
+        '[data-testid="incognito-mode-toggle"][data-state="active"]',
+        '[data-testid="incognito-mode-toggle"][aria-pressed="true"]',
+        '[data-testid="incognito-mode-toggle"][aria-checked="true"]',
+        '[data-testid="composer-incognito-toggle"][data-state="active"]',
+        '[data-testid="composer-incognito-toggle"][aria-pressed="true"]',
         '[data-testid="composer-mode-incognito"][data-state="active"]',
+        '[data-testid="composer-mode-incognito"][aria-pressed="true"]',
+        '[data-testid="composer-mode-incognito"][aria-checked="true"]',
+        '[aria-label*="incognito" i][data-state="active"]',
+        '[aria-label*="incognito" i][aria-pressed="true"]',
+        '[aria-label*="incognito" i][aria-checked="true"]',
+        '[data-testid*="incognito"][data-state="active"]',
       ];
-      if (indicatorSelectors.some((sel) => document.querySelector(sel))) {
-        return true;
-      }
-
-      const incognitoPill = document.querySelector('[data-testid="composer-mode-incognito"]');
       if (
-        incognitoPill instanceof HTMLElement &&
-        (incognitoPill.getAttribute('aria-pressed') === 'true' ||
-          incognitoPill.getAttribute('aria-checked') === 'true')
+        indicatorSelectors.some((selector) => {
+          const element = document.querySelector(selector);
+          return element instanceof HTMLElement && visible(element);
+        })
       ) {
         return true;
       }
 
-      const bodyText = (document.body?.innerText || document.body?.textContent || '').toLowerCase();
-      return bodyText.includes("you're incognito") || bodyText.includes('incognito chat');
+      const bannerText = Array.from(
+        document.querySelectorAll('[role="status"], [role="banner"], [data-testid*="incognito" i]'),
+      )
+        .filter((element) => element instanceof HTMLElement && visible(element))
+        .map((element) => normalizeWhitespace(element.textContent || ''))
+        .join(' ');
+      return /\b(?:turn off|exit|leave)\s+incognito\b|\b(?:you['’]re|you are)\s+in\s+an?\s+incognito\s+chat\b/i.test(
+        bannerText,
+      );
     } catch {
       return false;
     }
@@ -1356,7 +1409,10 @@
     for (const sel of iconSelectors) {
       const icons = Array.from(document.querySelectorAll(sel));
       for (const icon of icons) {
-        if (!(icon instanceof HTMLElement)) continue;
+        // SVGElement does not inherit from HTMLElement. Icon-only send
+        // controls are common in Claude's responsive composer, so accept any
+        // Element here and resolve the actionable ancestor below.
+        if (!(icon instanceof Element)) continue;
         const button = icon.closest('button, [role="button"]');
         if (button instanceof HTMLElement) push(button);
       }
@@ -1496,7 +1552,15 @@
       const incognitoResult = await enableIncognitoMode();
       if (incognitoResult.warnings) warnings.push(...incognitoResult.warnings);
       if (!incognitoResult.success) {
-        warnings.push('Incognito mode could not be confirmed; continuing without it');
+        const error = 'Claude temporary chat could not be confirmed; prompt was not sent';
+        warnings.push(error);
+        return {
+          ok: false,
+          error,
+          code: 'CLAUDE_INCOGNITO_ACTIVATION_FAILED',
+          state: 'privacy-activation-failed',
+          warnings,
+        };
       }
       await ensureEditorReady(15000).catch(() => null);
     }
@@ -1505,7 +1569,15 @@
       const researchResult = await enableResearchMode();
       if (researchResult.warnings) warnings.push(...researchResult.warnings);
       if (!researchResult.success) {
-        warnings.push('Research mode could not be confirmed; continuing without it');
+        const error = 'Claude Research mode could not be confirmed; prompt was not sent';
+        warnings.push(error);
+        return {
+          ok: false,
+          error,
+          code: 'CLAUDE_RESEARCH_ACTIVATION_FAILED',
+          state: 'research-activation-failed',
+          warnings,
+        };
       }
       await ensureEditorReady(15000).catch(() => null);
     }
@@ -1518,7 +1590,15 @@
   // ---------------------------------------------------------------------------
   // Ported logic: claudeFollowUpMessage (follow-up)
   // ---------------------------------------------------------------------------
-  async function claudeFollowUpMessage(promptText) {
+  async function claudeFollowUpMessage(promptText, options = {}) {
+    if (options?.incognito && !isIncognitoUiActive()) {
+      const err = Object.assign(
+        new Error('Claude private follow-up requires an already-active Incognito chat'),
+        { code: 'CLAUDE_PRIVATE_FOLLOWUP_REQUIRES_ACTIVE_INCOGNITO' },
+      );
+      throw err;
+    }
+
     const warnings = [];
     try {
       await composeAndSendMessage(promptText, warnings);
@@ -1539,8 +1619,8 @@
       const incognito = options?.incognito ? 'Yes' : 'No';
       return automateClaudeInteraction(String(prompt || ''), research, incognito);
     },
-    followup: async ({ prompt }) => {
-      return claudeFollowUpMessage(String(prompt || ''));
+    followup: async ({ prompt, options }) => {
+      return claudeFollowUpMessage(String(prompt || ''), options);
     },
   };
 

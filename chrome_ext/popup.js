@@ -28,14 +28,11 @@
   // Store cleanup functions for event listeners
   const cleanupFunctions = [];
 
-  // Utility: wait
-  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-
   // Utility: send message to background with safe error handling
   async function sendMessage(type, params = {}) {
     try {
       const response = await chrome.runtime.sendMessage({ type, ...params });
-      return response;
+      return response || { ok: false, error: 'The extension did not return a response' };
     } catch (error) {
       return { ok: false, error: error?.message || String(error) };
     }
@@ -53,6 +50,39 @@
 
   function clearStatus() { 
     setStatus('', 'info'); 
+  }
+
+  async function watchDispatchStatus() {
+    const render = (status) => {
+      if (!status || typeof status.message !== 'string') return;
+      setStatus(status.message, status.pending ? 'info' : status.ok ? 'success' : 'error');
+    };
+    let receivedUpdate = false;
+    const onChanged = (changes, area) => {
+      if (area !== 'session') return;
+      if (changes.draft && !changes.draft.newValue && changes.draft.oldValue?.text === els.prompt.value) {
+        els.prompt.value = '';
+        state.lastDraftText = '';
+        state.draftSaved = false;
+        renderDraftStatus();
+        updateClearButton();
+        updateCharCount();
+        autoExpandTextarea();
+      }
+      if (changes.lastDispatchStatus) {
+        receivedUpdate = true;
+        render(changes.lastDispatchStatus.newValue);
+        if (!state.sending && changes.lastDispatchStatus.newValue?.pending === false) loadSessions();
+      }
+    };
+    chrome.storage.onChanged.addListener(onChanged);
+    cleanupFunctions.push(() => chrome.storage.onChanged.removeListener(onChanged));
+    try {
+      const data = await chrome.storage.session.get(['lastDispatchStatus']);
+      if (!receivedUpdate) render(data.lastDispatchStatus);
+    } catch (e) {
+      console.debug('[llm-burst] Could not restore dispatch status:', e);
+    }
   }
 
   // Persistent, quiet draft indicator: appears once and stays put instead of
@@ -125,11 +155,6 @@
       return;
     }
     
-    // Limit draft size to 10KB
-    if (text.length > 10240) {
-      text = text.substring(0, 10240);
-    }
-    
     try {
       await chrome.storage.session.set({
         draft: {
@@ -141,6 +166,9 @@
       state.draftSaved = true;
       renderDraftStatus();
     } catch (e) {
+      state.draftSaved = false;
+      renderDraftStatus();
+      showInlineNotice('Could not save this draft');
       console.error('[llm-burst] Failed to save draft:', e);
     }
   }
@@ -164,6 +192,7 @@
     try {
       await chrome.storage.session.remove(['draft']);
       state.draftSaved = false;
+      state.lastDraftText = '';
       renderDraftStatus();
     } catch (e) {
       console.error('[llm-burst] Failed to clear draft:', e);
@@ -195,7 +224,7 @@
     
     if (els.charCount) {
       if (count > 1000) {
-        els.charCount.textContent = `${count.toLocaleString()} / 10,000`;
+        els.charCount.textContent = `${count.toLocaleString()} characters`;
         els.charCount.style.display = 'block';
       } else {
         els.charCount.style.display = 'none';
@@ -238,6 +267,7 @@
       
       // First check for saved draft
       const draft = await loadDraft();
+      if (els.prompt.value) return;
       if (draft) {
         els.prompt.value = draft;
         els.prompt.dispatchEvent(new Event('input', { bubbles: true }));
@@ -249,6 +279,7 @@
       
       // Try clipboard (often fails without user gesture)
       const text = await navigator.clipboard.readText();
+      if (els.prompt.value) return;
       if (text && text.trim().length > 0) {
         els.prompt.value = text.trim();
         els.prompt.dispatchEvent(new Event('input', { bubbles: true }));
@@ -496,7 +527,6 @@
       } else {
         updateTriggerText();
       }
-      clearStatus();
     } catch (e) {
       console.error('[llm-burst] Failed to load sessions:', e);
       setStatus('Failed to load sessions', 'error');
@@ -758,7 +788,7 @@
 
   // Send handler
   async function handleSend() {
-    if (state.sending) return;
+    if (state.sending || els.sendButton.disabled) return;
     
     const prompt = els.prompt.value.trim();
     if (!prompt) {
@@ -768,20 +798,24 @@
     }
     
     const providers = getSelectedProviders();
-    if (providers.length === 0) {
+    if (state.isNewSession && providers.length === 0) {
       setStatus('Please select at least one provider', 'error');
       return;
     }
     
     const sessionId = state.selectedSessionId;
     const isNew = sessionId === '__new__';
+
+    // Lock before auto-naming.  Auto-naming is part of the send flow and may
+    // wait on a provider request; leaving the lock unset here lets a rapid
+    // double-click start two sessions before the first dispatch begins.
+    setLoading(true);
+    clearStatus();
     
     // Auto-generate title if needed (for new sessions with no manual title)
     if (isNew && !state.titleDirty && !els.groupTitle?.value && prompt) {
       await generateTitle();
     }
-    
-    setLoading(true);
     
     let result;
     if (isNew) {
@@ -807,12 +841,14 @@
     setLoading(false);
     
     if (result.ok) {
-      setStatus('Sent successfully!', 'success');
-      els.prompt.value = '';
-      await clearDraft();
-      updateClearButton();
-      updateCharCount();
-      autoExpandTextarea();
+      setStatus(result.notice || 'Sent successfully!', 'success');
+      if (els.prompt.value.trim() === prompt) {
+        els.prompt.value = '';
+        await clearDraft();
+        updateClearButton();
+        updateCharCount();
+        autoExpandTextarea();
+      }
       
       // Reload sessions if new one was created
       if (isNew && result.sessionId) {
@@ -820,7 +856,15 @@
         selectSession(result.sessionId);
       }
       
-      setTimeout(() => window.close(), 1500);
+      if (!result.notice) {
+        setTimeout(() => { if (!els.prompt.value && !state.sending) window.close(); }, 1500);
+      }
+    } else if (result.partial) {
+      // A burst can reach some providers while another provider is still
+      // blocked, logged out, or missing its composer.  Keep the prompt visible
+      // for recovery, but make the partial outcome explicit instead of
+      // reporting a misleading all-success message.
+      setStatus(result.error || 'Sent to some providers; others failed', 'error');
     } else {
       setStatus(result.error || 'Failed to send', 'error');
     }
@@ -1131,9 +1175,6 @@
   
   // Initialize
   async function init() {
-    // Wait for DOM to be ready
-    await sleep(100);
-    
     captureElements();
     bindEvents();
     updateUIState();
@@ -1142,6 +1183,8 @@
     await loadDefaults();
     await applyPendingPopupOptions();
     await loadSessions();
+    await watchDispatchStatus();
+    els.sendButton.disabled = false;
     
     // Try prefill from clipboard or draft
     await prefillFromClipboard();
@@ -1160,6 +1203,6 @@
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
   } else {
-    setTimeout(init, 50);
+    init();
   }
 })();

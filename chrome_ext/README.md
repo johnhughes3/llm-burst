@@ -70,7 +70,8 @@ Use this checklist to verify end-to-end behavior.
 
 - Gemini Research
   - Enable Research and include Gemini.
-  - Confirm the Tools panel indicates “Deep Research” is active.
+  - Gemini uses the model selected in the tab. On the current website, the Research toggle selects **Upload & tools (+) → More tools → Deep research**.
+  - After submitting the prompt, the extension watches for the research plan. If Chrome shows a notice to check Gemini, open the existing tab and click **Start research** when the plan is ready.
 
 - Gemini Incognito (Temporary chat)
   - Enable Incognito and include Gemini.

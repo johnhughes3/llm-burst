@@ -16,6 +16,27 @@
   const ns = (window.llmBurst = window.llmBurst || {});
   ns.injectors = ns.injectors || {};
 
+  // Chrome tab IDs survive navigation. Check the receiving document before
+  // giving an injector a follow-up intended for a saved provider tab.
+  function pageProvider() {
+    switch (location.hostname) {
+      case 'chatgpt.com':
+      case 'chat.openai.com':
+        return 'CHATGPT';
+      case 'claude.ai':
+        return 'CLAUDE';
+      case 'gemini.google.com':
+        return 'GEMINI';
+      case 'grok.com':
+      case 'grok.x.ai':
+        return 'GROK';
+      case 'x.com':
+      case 'www.x.com':
+        if (/^\/i\/grok(?:\/|$)/.test(location.pathname)) return 'GROK';
+    }
+    return null;
+  }
+
   function log(...args) {
     try { console.debug('[llm-burst][router]', ...args); } catch {}
   }
@@ -44,6 +65,7 @@
    * Handle injection message by dispatching to the appropriate injector.
    */
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!['llmburst-inject', 'llmburst-router-ping'].includes(message?.type)) return false;
     (async () => {
       try {
         if (!message || typeof message !== 'object') return;
@@ -57,6 +79,8 @@
           const options = message.options || {};
 
           if (!provider) throw new Error('provider is required');
+          if (pageProvider() !== provider) throw new Error('This tab is no longer on the selected provider.');
+          if (mode !== 'submit' && mode !== 'followup') throw new Error('Unknown injection mode');
           if (!prompt || prompt.trim().length === 0) throw new Error('prompt is required');
 
           const injector = await waitForInjector(provider, 7000);
@@ -66,6 +90,12 @@
             throw new Error(`Injector function for mode "${mode}" not implemented for ${provider}`);
           }
 
+          const thread = message.expectedThread;
+          if (mode === 'followup' && thread && (thread.origin !== location.origin ||
+              thread.path !== location.pathname.replace(/\/$/, '') ||
+              (thread.conversation && thread.conversation !== new URL(location.href).searchParams.get('conversation')))) {
+            throw new Error('This tab has switched conversations. Return to the original thread to continue.');
+          }
           const result = await fn({ prompt, options });
 
           if (result && typeof result === 'object' && Object.prototype.hasOwnProperty.call(result, 'ok')) {
