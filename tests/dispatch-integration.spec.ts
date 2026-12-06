@@ -267,6 +267,43 @@ test.describe('MV3 popup-to-provider dispatch', () => {
     }
   });
 
+  test('generates a title with the Flash-Lite alias and honors a saved model override', async () => {
+    const harness = await launchExtension([]);
+    try {
+      const paths: string[] = [];
+      await harness.context.route('https://generativelanguage.googleapis.com/**', async (route) => {
+        paths.push(new URL(route.request().url()).pathname);
+        await route.fulfill({ json: {
+          candidates: [{ content: { parts: [{ text: 'Example Title ' + paths.length }] } }],
+        } });
+      });
+      const options = await harness.context.newPage();
+      await options.goto('chrome-extension://' + harness.extensionId + '/options.html');
+      const model = options.getByLabel('Model (optional)');
+      await expect(model).toHaveAttribute('placeholder', 'gemini-flash-lite-latest');
+      await options.getByLabel('API Key', { exact: true }).fill('offline-test-key');
+      const popup = await openPopup(harness);
+      await popup.locator('#advancedOptions summary').click();
+      await popup.locator('#prompt').fill('Name this example');
+
+      for (const [index, value] of ['', 'models/pinned-model', ''].entries()) {
+        await model.fill(value);
+        await options.getByRole('button', { name: 'Save', exact: true }).click();
+        await expect.poll(() => harness.worker.evaluate(async () =>
+          (await chrome.storage.sync.get('geminiModel')).geminiModel)).toBe(value);
+        await popup.getByRole('button', { name: 'Auto-generate title' }).click();
+        await expect(popup.locator('#groupTitle')).toHaveValue('Example Title ' + (index + 1));
+      }
+      expect(paths).toEqual([
+        '/v1beta/models/gemini-flash-lite-latest:generateContent',
+        '/v1beta/models/pinned-model:generateContent',
+        '/v1beta/models/gemini-flash-lite-latest:generateContent',
+      ]);
+    } finally {
+      await harness.close();
+    }
+  });
+
   test('reports a saved tab that was navigated to another provider as a follow-up failure', async () => {
     const harness = await launchExtension([
       { provider: 'CHATGPT', body: createChatGPTFixture() },
