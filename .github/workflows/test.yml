@@ -6,7 +6,7 @@ on:
 
 jobs:
   test:
-    runs-on: macos-latest
+    runs-on: ${{ (vars.CI_RUNNER_MACOS == 'macos-latest' || vars.CI_RUNNER_MACOS == 'macci' || startsWith(vars.CI_RUNNER_MACOS, 'macci-')) && vars.CI_RUNNER_MACOS || 'macci' }}
 
     steps:
       - uses: actions/checkout@v7

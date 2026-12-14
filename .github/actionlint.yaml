@@ -1,5 +1,7 @@
 self-hosted-runner:
   labels:
     - ubicloud-standard-2
+    - macci
+    - macci-cache
 
 config-variables: null
